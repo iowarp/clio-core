@@ -266,16 +266,18 @@ void Client::MountStarted(clio::cte::fs::DropPagesFn drop_pages) {
 }
 
 clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
-  const clio::cte::fs::FsOpenHints h = hfs::Client::OpenHints(fd, pid);
+  clio::cte::fs::FsOpenHints h = hfs::Client::OpenHints(fd, pid);
   std::lock_guard<std::mutex> g(fd_mu_);
   auto it = fds_.find(fd);
   if (it == fds_.end()) return h;
   // Whether the kernel's page cache is used (direct_io) doesn't matter here: a
   // file that may be mapped keeps it (#1818), and still a write must be at the
   // page's owner before it returns, or other nodes read old bytes (#1815).
-  // The ranks of a job on this node alone need no such care: hash_fs marks the
-  // writes of a job that spans nodes, and only those.
   if (it->second.multi_writer) it->second.direct_writes = true;
+  // hash_fs also skips the page cache for a file that ranks on this node alone
+  // share. Not here: ior-hard write gained nothing sure, and reading the file
+  // back was 19% slower.
+  if (!it->second.direct_writes) h.direct_io = false;
   return h;
 }
 

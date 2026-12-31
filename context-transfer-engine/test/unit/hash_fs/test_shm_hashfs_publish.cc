@@ -49,8 +49,8 @@
  *
  * Also: a write to a file that another node writes, too, must be at the page's
  * owner when it returns, whatever the kernel's page cache does (#1815); and a
- * file that ranks of a job on one node share skips the page cache, while its
- * writes still stay in this node's cache.
+ * file that ranks of a job on one node share skips the page cache in hash_fs,
+ * and keeps it (and this node's cache) in shm_hashfs.
  */
 
 #include <fcntl.h>
@@ -374,11 +374,12 @@ class SharedFileClient : public clio::cte::shm_hashfs::Client {
    * @param path the file, created here
    * @param pid the process the second open is for
    * @param direct out: whether the second one skips the kernel's page cache
+   * @param hash_direct out: the same if this were hash_fs
    * @param buffered out: whether the write only reached this node's cache
    * @return true when every call succeeded
    */
   bool WriteAsSecond(const std::string &path, int pid, bool *direct,
-                     bool *buffered) {
+                     bool *hash_direct, bool *buffered) {
     const int first = OpenFd(path, O_CREAT | O_RDWR, 0644);
     const int fd = OpenFd(path, O_RDWR, 0644);
     if (first < 0 || fd < 0) return false;
@@ -387,6 +388,7 @@ class SharedFileClient : public clio::cte::shm_hashfs::Client {
       std::lock_guard<std::mutex> g(fd_mu_);
       tag = fds_[fd].tag;
     }
+    *hash_direct = clio::cte::hash_fs::Client::OpenHints(fd, pid).direct_io;
     *direct = OpenHints(fd, pid).direct_io;
     const std::vector<char> data(8192, 'x');
     const auto n = PwriteFd(fd, data.data(), data.size(), 0);
@@ -489,15 +491,18 @@ TEST_CASE("shm_hashfs: a publish racing a truncate does not regrow the file",
   REQUIRE_FALSE(buffered);
 #ifdef __linux__
   bool direct = true;
+  bool hash_direct = true;
   REQUIRE(client.WriteAsSecond("clio::/two.bin", /*pid=*/0, &direct,
-                               &buffered));
+                               &hash_direct, &buffered));
   REQUIRE_FALSE(direct);  // no job: either process may map the file
+  REQUIRE_FALSE(hash_direct);
   REQUIRE(buffered);
   RankProcess rank;
   REQUIRE(rank.Pid() > 0);
   REQUIRE(client.WriteAsSecond("clio::/ranks.bin", rank.Pid(), &direct,
-                               &buffered));
-  REQUIRE(direct);
+                               &hash_direct, &buffered));
+  REQUIRE_FALSE(direct);
+  REQUIRE(hash_direct);
   REQUIRE(buffered);
 #endif
 
