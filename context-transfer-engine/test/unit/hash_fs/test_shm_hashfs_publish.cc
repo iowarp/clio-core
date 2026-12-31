@@ -48,10 +48,17 @@
  * for publishes started before it, so it must still return.
  *
  * Also: a write to a file that another node writes, too, must be at the page's
- * owner when it returns, whatever the kernel's page cache does (#1815).
+ * owner when it returns, whatever the kernel's page cache does (#1815); and a
+ * file that ranks of a job on one node share skips the page cache, while its
+ * writes still stay in this node's cache.
  */
 
 #include <fcntl.h>
+#ifdef __linux__
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -360,7 +367,59 @@ class SharedFileClient : public clio::cte::shm_hashfs::Client {
     const bool closed = CloseFd(fd) == 0;
     return cached && closed && n == static_cast<decltype(n)>(data.size());
   }
+
+  /**
+   * Open a file for writing twice, as two processes do, and write through the
+   * second descriptor.
+   * @param path the file, created here
+   * @param pid the process the second open is for
+   * @param direct out: whether the second one skips the kernel's page cache
+   * @param buffered out: whether the write only reached this node's cache
+   * @return true when every call succeeded
+   */
+  bool WriteAsSecond(const std::string &path, int pid, bool *direct,
+                     bool *buffered) {
+    const int first = OpenFd(path, O_CREAT | O_RDWR, 0644);
+    const int fd = OpenFd(path, O_RDWR, 0644);
+    if (first < 0 || fd < 0) return false;
+    clio::cte::core::TagId tag;
+    {
+      std::lock_guard<std::mutex> g(fd_mu_);
+      tag = fds_[fd].tag;
+    }
+    *direct = OpenHints(fd, pid).direct_io;
+    const std::vector<char> data(8192, 'x');
+    const auto n = PwriteFd(fd, data.data(), data.size(), 0);
+    *buffered = HasUnpublished(clio::cte::hash_fs::FsPack(tag));
+    const bool closed = CloseFd(fd) == 0 && CloseFd(first) == 0;
+    return closed && n == static_cast<decltype(n)>(data.size());
+  }
 };
+
+#ifdef __linux__
+/** A process whose environment is that of one of two ranks on one node. */
+class RankProcess {
+ public:
+  RankProcess() {
+    char arg0[] = "sleep", arg1[] = "600";
+    char size[] = "OMPI_COMM_WORLD_SIZE=2";
+    char local[] = "OMPI_COMM_WORLD_LOCAL_SIZE=2";
+    char *argv[] = {arg0, arg1, nullptr};
+    char *env[] = {size, local, nullptr};
+    if (posix_spawnp(&pid_, arg0, nullptr, nullptr, argv, env) != 0) pid_ = 0;
+  }
+  ~RankProcess() {
+    if (pid_ <= 0) return;
+    kill(pid_, SIGKILL);
+    waitpid(pid_, nullptr, 0);
+  }
+  /** @return its process id; 0 if it could not be started */
+  int Pid() const { return pid_; }
+
+ private:
+  pid_t pid_ = 0;
+};
+#endif
 
 }  // namespace
 
@@ -428,6 +487,19 @@ TEST_CASE("shm_hashfs: a publish racing a truncate does not regrow the file",
   REQUIRE(buffered);  // the write is seen where the next check looks for it
   REQUIRE(client.WriteAs("clio::/shared.bin", /*shared=*/true, &buffered));
   REQUIRE_FALSE(buffered);
+#ifdef __linux__
+  bool direct = true;
+  REQUIRE(client.WriteAsSecond("clio::/two.bin", /*pid=*/0, &direct,
+                               &buffered));
+  REQUIRE_FALSE(direct);  // no job: either process may map the file
+  REQUIRE(buffered);
+  RankProcess rank;
+  REQUIRE(rank.Pid() > 0);
+  REQUIRE(client.WriteAsSecond("clio::/ranks.bin", rank.Pid(), &direct,
+                               &buffered));
+  REQUIRE(direct);
+  REQUIRE(buffered);
+#endif
 
   (void)RunCli({"stop", "--grace-period", "2000"},
                (work / "stop.log").string(), 90);

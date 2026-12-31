@@ -273,7 +273,9 @@ clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
   // Whether the kernel's page cache is used (direct_io) doesn't matter here: a
   // file that may be mapped keeps it (#1818), and still a write must be at the
   // page's owner before it returns, or other nodes read old bytes (#1815).
-  if (h.direct_io || it->second.multi_writer) it->second.direct_writes = true;
+  // The ranks of a job on this node alone need no such care: hash_fs marks the
+  // writes of a job that spans nodes, and only those.
+  if (it->second.multi_writer) it->second.direct_writes = true;
   return h;
 }
 
