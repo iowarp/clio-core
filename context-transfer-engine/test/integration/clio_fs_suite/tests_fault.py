@@ -5745,7 +5745,9 @@ def t_late_handback_is_seen(ctx):
   """Files are changed in place while the owner of their page is down. It
   returns while the node that took the changes is down, and the files are read.
   Once that node is back too, every node must read the changes: the owner had
-  them on its disk, and served what its caches held from before (#1801)."""
+  them on its disk, and served what its caches held from before (#1801).
+  Until then it may refuse its data, and with it the root directory: no mount
+  there before that node is back."""
   owner, standin, writer = 0, 1, 2
   size, cl = 65536, ctx.cl
   ctx.ok(writer, 'makedirs', path=ctx.dir)
@@ -5760,11 +5762,12 @@ def t_late_handback_is_seen(ctx):
       break
   ctx.check(files, f'no page is owned by node{owner}')
 
-  def start(i):
+  def start(i, mount=True):
     h = ctx.hosts[i]
     cl.start_runtime(h)
     ctx.check(cl.runtime_up(h) is True, f'node{i}: runtime did not start')
-    ctx.check(cl.mount(h, timeout=300) is True, f'node{i}: no mount')
+    if mount:
+      ctx.check(cl.mount(h, timeout=300) is True, f'node{i}: no mount')
     cl.agents.pop(h, None)
 
   def kill(i):
@@ -5779,12 +5782,18 @@ def t_late_handback_is_seen(ctx):
     ctx.ok(writer, 'close', h=h)
   kill(standin)
   time.sleep(5)
-  start(owner)
+  start(owner, mount=False)
   time.sleep(30)  # it stops waiting for the other's list
-  for i in (owner, writer):
-    for p in files:
-      ctx.call(i, 'verify_file', path=p, size=size, seed=2)  # may fail
+  old = []
+  for p in files:
+    r = ctx.call(writer, 'verify_file', path=p, size=size, seed=2)
+    if r.get('wrong'):  # an error is fine
+      old.append(p)
+  ctx.check(not old, f'older data without an error: {old[:4]}')
   start(standin)
+  ctx.check(cl.mount(ctx.hosts[owner], timeout=300) is True,
+            f'node{owner}: no mount')
+  cl.agents.pop(ctx.hosts[owner], None)
   old, end = [True], time.time() + 60
   while old and time.time() < end:
     time.sleep(3)
