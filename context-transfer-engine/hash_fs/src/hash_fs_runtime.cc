@@ -30,6 +30,7 @@
 
 #include <clio_ctp/util/config_parse.h>
 #include <clio_cte/core/blob_placement.h>
+#include <clio_cte/hash_fs/fs_xattr_record.h>
 #include <clio_cte/hash_fs/hash_fs_runtime.h>
 #include <clio_runtime/evlat.h>
 
@@ -91,54 +92,10 @@ inline clio::run::u64 NowUtcNs() {
 }
 
 
-// ---- extended-attribute (xattr) blob (de)serialization ----
-// A file's xattrs are stored as ONE blob under the global xattr tag, named by
-// the file's packed id (decimal). Payload = repeated records
-// [u32 name_len][name][u32 val_len][val] (values may hold NULs).
+// ---- extended-attribute (xattr) blobs: see fs_xattr_record.h ----
+/** @return the name of an inode's blob under the global xattr tag */
 inline std::string XattrKey(clio::run::u64 packed) {
   return std::to_string(packed);
-}
-inline void PutU32(std::string &out, clio::run::u32 v) {
-  char b[4];
-  std::memcpy(b, &v, 4);  // host is little-endian on all supported targets
-  out.append(b, 4);
-}
-/** The record of an inode without xattrs any more: the start of an empty name,
- *  which DeserializeXattrs (of earlier builds too) reads as none. */
-const std::string kNoXattrs(4, '\0');
-
-inline std::string SerializeXattrs(
-    const std::vector<std::pair<std::string, std::string>> &xa) {
-  std::string out;
-  for (const auto &kv : xa) {
-    PutU32(out, static_cast<clio::run::u32>(kv.first.size()));
-    out.append(kv.first.data(), kv.first.size());
-    PutU32(out, static_cast<clio::run::u32>(kv.second.size()));
-    out.append(kv.second.data(), kv.second.size());
-  }
-  return out;
-}
-inline std::vector<std::pair<std::string, std::string>> DeserializeXattrs(
-    const char *data, size_t len) {
-  std::vector<std::pair<std::string, std::string>> xa;
-  size_t pos = 0;
-  while (pos + 4 <= len) {
-    clio::run::u32 nlen = 0;
-    std::memcpy(&nlen, data + pos, 4);
-    pos += 4;
-    if (pos + nlen > len) break;
-    std::string name(data + pos, nlen);
-    pos += nlen;
-    if (pos + 4 > len) break;
-    clio::run::u32 vlen = 0;
-    std::memcpy(&vlen, data + pos, 4);
-    pos += 4;
-    if (pos + vlen > len) break;
-    std::string val(data + pos, vlen);
-    pos += vlen;
-    xa.emplace_back(std::move(name), std::move(val));
-  }
-  return xa;
 }
 
 /** Random backoff (us) for a two-party operation that lost a race. */
@@ -3526,10 +3483,8 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(g);
         grc = g->GetReturnCode();
-        if (grc == 0) {
-          xa = DeserializeXattrs(buf.ptr_, len);
-        } else {
-          resp.rc_ = EIO;
+        if (grc != 0 || !DeserializeXattrs(buf.ptr_, len, &xa)) {
+          resp.rc_ = EIO;  // with rc 0: the record is damaged
         }
         ipc->FreeBuffer(buf);
       } else {
@@ -3592,7 +3547,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
   if (store) {
     // Removing the last one leaves a record that says "none": with the blob
     // deleted, a stand-in for its owner cannot tell that from a lost copy.
-    const std::string payload = xa.empty() ? kNoXattrs : SerializeXattrs(xa);
+    const std::string payload = SerializeXattrs(xa);
     auto *ipc = CLIO_IPC;
     ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(payload.size());
     if (buf.IsNull()) {
