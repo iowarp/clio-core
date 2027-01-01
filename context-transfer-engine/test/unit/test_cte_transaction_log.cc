@@ -805,10 +805,14 @@ TEST_CASE("TransactionLog - reopening cuts a bad tail so new records survive",
     log.Close();
     good_size = fs::file_size(path);
   }
+  {  // a torn record, with zeros behind it
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    out << std::string(17, '\xA5');
+  }
   TxnAppendZeros(path, 1000);
   {
     TransactionLog log;
-    log.Open(path, 1 << 20);  // cuts the zeros, keeps a copy
+    log.Open(path, 1 << 20);  // cuts the tail, keeps a copy
     REQUIRE(fs::file_size(path) == good_size);
     REQUIRE(fs::exists(path + ".bad." + std::to_string(good_size)));
     TxnLogTags(log, 3, 2);
@@ -822,6 +826,58 @@ TEST_CASE("TransactionLog - reopening cuts a bad tail so new records survive",
   REQUIRE(last.tag_name_ == "t4");
   TxnRemove(path + ".bad." + std::to_string(good_size));
   TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - a killed runtime's shard goes on where it ended",
+          "[cte][txnlog]") {
+  // Records are written over zeros written ahead (Linux). A killed runtime
+  // leaves those zeros: they are the end of the shard, not damage.
+  std::string path = TxnTempFile("txn_reserved");
+  std::string killed = TxnTempFile("txn_reserved_killed");
+  TxnRemove(path);
+  TxnRemove(killed);
+  clio::run::u64 good_size = 0;
+  std::atomic<clio::run::u64> seq{0};
+  {
+    TransactionLog log;
+    log.SetSeqCounter(&seq);
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 1);
+    const auto length = fs::file_size(path);
+    TxnLogTags(log, 1, 2);
+    REQUIRE(log.Sync());
+    good_size = log.Size();
+#ifdef __linux__
+    REQUIRE(fs::file_size(path) == length);  // it did not grow
+    REQUIRE(length > good_size);
+#endif
+    fs::copy_file(path, killed);
+    log.Close();
+    REQUIRE(fs::file_size(path) == good_size);  // a clean stop leaves none
+    REQUIRE(log.Size() == good_size);
+  }
+  {
+    TransactionLog log;
+    log.SetSeqCounter(&seq);
+    log.Open(killed, 1 << 20);
+    REQUIRE(log.Size() == good_size);
+    REQUIRE_FALSE(fs::exists(killed + ".bad." + std::to_string(good_size)));
+    TxnLogTags(log, 3, 2);
+    log.TruncateThrough(0);  // rewrites the shard, zeros left out
+    TxnLogTags(log, 5, 1);
+    REQUIRE(log.Sync());
+  }
+  TransactionLog reader;
+  reader.Configure(killed, 1 << 20);
+  auto entries = reader.Load();
+  REQUIRE(entries.size() == 6);
+  for (size_t i = 0; i < entries.size(); ++i) {
+    TxnCreateTag tag =
+        TransactionLog::DeserializeCreateTag(entries[i].payload_);
+    REQUIRE(tag.tag_name_ == "t" + std::to_string(i));
+  }
+  TxnRemove(path);
+  TxnRemove(killed);
 }
 
 TEST_CASE("TransactionLog - a record that does not decode ends the shard",
@@ -869,11 +925,12 @@ TEST_CASE("TransactionLog - at most a few cut tails are kept per shard",
   for (int round = 0; round < 6; ++round) {
     {
       TransactionLog log;
-      log.Open(path, 1 << 20);  // cuts the previous round's zeros
+      log.Open(path, 1 << 20);  // cuts the previous round's junk
       TxnLogTags(log, round, 1);
       log.Close();
     }
-    TxnAppendZeros(path, 100);
+    std::ofstream junk(path, std::ios::binary | std::ios::app);
+    junk << std::string(100, '\xA5');
   }
   REQUIRE(copies() == 3);
   for (const auto &e : fs::directory_iterator(fs::path(path).parent_path())) {
@@ -1022,7 +1079,8 @@ TEST_CASE("TransactionLog - a WAL3 shard stays WAL3 until a snapshot",
     TransactionLog reader;
     reader.Configure(path, 1 << 20);
     auto res = reader.LoadChecked();
-    REQUIRE(res.why.empty());
+    // The log is open: zeros written ahead may follow the records.
+    REQUIRE((res.why.empty() || res.zero_tail));
     REQUIRE(res.records.size() == 3);
   }
   log.Close();
@@ -1145,6 +1203,97 @@ TEST_CASE("RecordLog - a newer build's log is refused, a torn one is not",
   TxnRemove(path);
 }
 
+TEST_CASE("RecordLog - a killed run's log goes on where its records ended",
+          "[cte][txnlog][recordlog]") {
+  // Records are written over zeros written ahead (Linux); a kill leaves them.
+  using clio::cte::core::RecordLog;
+  const std::string path = TxnTempFile("record_log_reserved");
+  const std::string killed = TxnTempFile("record_log_reserved_killed");
+  TxnRemove(path);
+  TxnRemove(killed);
+  std::vector<std::string> seen;
+  const auto collect = [&seen](clio::run::u32, const std::string &p) {
+    seen.push_back(p);
+  };
+  {
+    RecordLog log;
+    REQUIRE(log.Open(path));
+    REQUIRE(log.Append(1, "a"));
+    const auto length = fs::file_size(path);
+    REQUIRE(log.Append(1, "b"));
+    REQUIRE(log.Unsynced());
+    REQUIRE(log.Sync());
+    REQUIRE_FALSE(log.Unsynced());
+#ifdef __linux__
+    REQUIRE(fs::file_size(path) == length);  // it did not grow
+#endif
+    fs::copy_file(path, killed);
+  }
+  const auto clean = fs::file_size(path);
+  REQUIRE(clean == 2 * (4 + 4 + 1 + 1 + 4));  // a clean stop leaves no zeros
+  {
+    RecordLog log;
+    REQUIRE(log.Open(killed));
+    REQUIRE(log.Unsynced());  // nobody knows whether they were synced
+    REQUIRE(log.Replay(collect) == 2);
+    REQUIRE(fs::file_size(killed) == clean);
+    REQUIRE(log.Append(1, "c"));
+    REQUIRE(log.Rewrite({{1, "x"}, {1, "y"}}));
+    REQUIRE(log.Append(1, "z"));
+    REQUIRE(log.Sync());
+  }
+  REQUIRE(seen == std::vector<std::string>({"a", "b"}));
+  seen.clear();
+  {
+    RecordLog log;
+    REQUIRE(log.Open(killed));
+    REQUIRE(log.Replay(collect) == 3);
+  }
+  REQUIRE(seen == std::vector<std::string>({"x", "y", "z"}));
+  TxnRemove(path);
+  TxnRemove(killed);
+}
+
+TEST_CASE("RecordLog - records appended while it syncs are all kept",
+          "[cte][txnlog][recordlog]") {
+  using clio::cte::core::RecordLog;
+  const std::string path = TxnTempFile("record_log_parallel");
+  TxnRemove(path);
+  const int kThreads = 4;
+  const int kRecords = 2000;
+  {
+    RecordLog log;
+    REQUIRE(log.Open(path));
+    std::atomic<int> left{kThreads};
+    std::atomic<int> failed{0};
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kThreads; ++t) {
+      writers.emplace_back([&, t] {
+        for (int i = 0; i < kRecords; ++i) {
+          if (!log.Append(1, std::to_string(t * kRecords + i))) ++failed;
+        }
+        --left;
+      });
+    }
+    std::thread syncer([&] {
+      while (left.load() != 0) {
+        if (!log.Sync()) ++failed;
+      }
+    });
+    for (auto &w : writers) w.join();
+    syncer.join();
+    REQUIRE(failed.load() == 0);
+    REQUIRE(log.Sync());
+    REQUIRE_FALSE(log.Unsynced());
+  }
+  std::set<std::string> seen;
+  RecordLog log;
+  REQUIRE(log.Open(path));
+  log.Replay([&seen](clio::run::u32, const std::string &p) { seen.insert(p); });
+  REQUIRE(seen.size() == static_cast<size_t>(kThreads * kRecords));
+  TxnRemove(path);
+}
+
 using clio::cte::core::CommitLog;
 
 using clio::cte::core::CommitRecord;
@@ -1152,6 +1301,13 @@ using clio::cte::core::CommitShardSeq;
 
 /** Size of an encoded commit record naming `n` shards. */
 static size_t TxnCommitSize(size_t n) { return 4 + 20 + 12 * n + 4; }
+
+/** Zeros a commit file holds behind its records after a rewrite. */
+#ifdef __linux__
+static constexpr size_t kTxnCommitZeros = CommitLog::kReserveBytes;
+#else
+static constexpr size_t kTxnCommitZeros = 0;
+#endif
 
 TEST_CASE("CommitLog - the last good record is the commit point",
           "[cte][txnlog][commit]") {
@@ -1179,8 +1335,13 @@ TEST_CASE("CommitLog - the last good record is the commit point",
   REQUIRE(recs[1].shards_.size() == 2);
   REQUIRE(recs[1].shards_[1].shard_ == 3);
   REQUIRE(recs[1].shards_[1].seq_ == 5);
+#ifdef __linux__
+  // Records go over the zeros: the file has the length its rewrite gave it.
+  REQUIRE(std::filesystem::file_size(path) == 4 + kTxnCommitZeros);
+#else
   REQUIRE(std::filesystem::file_size(path) ==
           4 + TxnCommitSize(0) + TxnCommitSize(2));
+#endif
   TxnRemove(path);
 }
 
@@ -1194,13 +1355,32 @@ TEST_CASE("CommitLog - a torn or corrupt record falls back to the previous",
     REQUIRE(log.Append(3, {}));
     REQUIRE(log.Append(7, {{1, 6}}));
   }
-  const std::string good = TxnSlurp(path);
+  const std::string good =
+      TxnSlurp(path).substr(0, 4 + TxnCommitSize(0) + TxnCommitSize(1));
   const std::string second = good.substr(4 + TxnCommitSize(0));
   clio::run::u64 cut = 0;
   // Torn: half a record after the last good one.
   TxnWriteAll(path, good + second.substr(0, second.size() / 2));
   REQUIRE(CommitLog::ReadLast(path, cut));
   REQUIRE(cut == 7);
+  // Torn within the zeros the file is written over: every length of it.
+  for (size_t keep = 0; keep < second.size(); ++keep) {
+    TxnWriteAll(path, good.substr(0, good.size() - second.size()) +
+                          second.substr(0, keep) + std::string(4096, '\0'));
+    REQUIRE(CommitLog::ReadLast(path, cut));
+    // Cut short only by zeros the record ends in, it is complete.
+    const bool whole = second.find_first_not_of('\0', keep) ==
+                       std::string::npos;
+    REQUIRE(cut == (whole ? 7 : 3));
+  }
+  // A core that starts on such a file writes behind the last good record.
+  {
+    CommitLog log;
+    REQUIRE(log.Open(path, 3));
+    REQUIRE(log.Append(9, {}));
+  }
+  REQUIRE(CommitLog::ReadLast(path, cut));
+  REQUIRE(cut == 9);
   // Corrupt: the last record's cut changed, its CRC no longer matches.
   std::string bad = good;
   bad[4 + TxnCommitSize(0) + 4] ^= 0x40;
@@ -1227,7 +1407,7 @@ TEST_CASE("CommitLog - a shard missing its named seq falls back",
   REQUIRE(commits.Open(pc, 0));
   TxnLogTags(a, 0, 3);  // seq 1..3
   REQUIRE(a.Sync());
-  const clio::run::u64 size_after_3 = std::filesystem::file_size(pa);
+  const clio::run::u64 size_after_3 = a.Size();
   REQUIRE(commits.Append(4, {}));  // round 1: shard already durable
   commits.MarkComplete(4);
   for (int i = 3; i < 6; ++i) {  // seq 4..6, not synced (no TxnLogTags:
@@ -1282,7 +1462,7 @@ TEST_CASE("CommitLog - the file stays bounded", "[cte][txnlog][commit]") {
     log.MarkComplete(c);
   }
   REQUIRE(std::filesystem::file_size(path) <=
-          CommitLog::kCompactBytes + TxnCommitSize(1) + 4);
+          CommitLog::kCompactBytes + TxnCommitSize(1) + 4 + kTxnCommitZeros);
   clio::run::u64 cut = 0;
   REQUIRE(CommitLog::ReadLast(path, cut));
   REQUIRE(cut == rounds);
@@ -1299,7 +1479,15 @@ TEST_CASE("CommitLog - the file stays bounded", "[cte][txnlog][commit]") {
   REQUIRE(recs[1].shards_.size() == 1);
   log.MarkComplete(rounds + 1);
   REQUIRE(log.Compact());
-  REQUIRE(std::filesystem::file_size(path) == 4 + TxnCommitSize(0));
+  REQUIRE(std::filesystem::file_size(path) ==
+          4 + TxnCommitSize(0) + kTxnCommitZeros);
+  // A record longer than the zeros left extends the file.
+  std::vector<CommitShardSeq> many;
+  for (uint32_t i = 0; i < 8000; ++i) many.push_back({i, 1});
+  REQUIRE(log.Append(rounds + 2, many));
+  REQUIRE(CommitLog::ReadAll(path, recs));
+  REQUIRE(recs.back().cut_ == rounds + 2);
+  REQUIRE(recs.back().shards_.size() == many.size());
   // Reopened at the point a replay settled on.
   CommitLog again;
   REQUIRE(again.Open(path, rounds));

@@ -1218,6 +1218,166 @@ TEST_CASE("ShmWtc - a full cache over a stalled drive hangs no writer",
   }
 }
 
+/**
+ * Sync a small tag while 96 one-MiB blobs of another are queued before it, in
+ * batches of one; check that it returns before all of those landed (#1821).
+ * @param big_synced whether a sync of the big tag is under way as well
+ */
+static void SmallSyncAheadOfBig(bool big_synced) {
+  constexpr int kBig = 96;
+  WtcFixture fx;
+  const clio::run::PoolId pool(big_synced ? 592 : 591, 0);
+  CreateCache(pool, big_synced ? "shm_wtc_turns" : "shm_wtc_own_sync",
+              256ull << 20, false, 0, 0, clio::cte::core::kCtePoolId,
+              1ull << 20);
+  clio::cte::core::Client io(pool);
+  Connect(io, pool);
+  const wtc::Root *root = TestView(io.CacheKeys())->GetRoot();
+  TagId big = MakeTag(io, big_synced ? "wtc_turn_big" : "wtc_own_big");
+  TagId small = MakeTag(io, big_synced ? "wtc_turn_small" : "wtc_own_small");
+  std::atomic<int> done{0};
+  StalledDrive stall;
+  PutMany(io, big, 'a', kBig, &done);
+  REQUIRE(done.load() == kBig);
+  // Two overlapping writes of one blob: moved ahead, they stay in order.
+  const std::string first = Payload(8192, 'x');
+  const std::string second = Payload(4096, 'k');
+  REQUIRE(io.PutBlob(small, "s", 0, first.size(), first.data()) == 0);
+  REQUIRE(io.PutBlob(small, "s", 2048, second.size(), second.data()) == 0);
+  const clio::run::u64 pushed = TestView(io.CacheKeys())->PushedNow();
+  // A big file's own sync, begun first, must not hold the small one up.
+  clio::run::Future<clio::cte::core::SyncTagTask> big_sync;
+  if (big_synced) {
+    big_sync = io.AsyncSyncTag(big, clio::run::PoolQuery::Local());
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  }
+  // An fsync stores the file's size in an attribute of the tag as well.
+  auto attr = io.AsyncTagSetXattr(small, "size", "8192", 0,
+                                  clio::run::PoolQuery::Local());
+  auto sync = io.AsyncSyncTag(small, clio::run::PoolQuery::Local());
+  // Let the sync reach the cache before anything lands.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  REQUIRE(stall.Resume());
+  sync.Wait();
+  attr.Wait();
+  const clio::run::u64 landed = root->flushed_.load();
+  REQUIRE(sync->GetReturnCode() == 0);
+  REQUIRE(attr->GetReturnCode() == 0);
+  std::string want = first;
+  want.replace(2048, second.size(), second);
+  REQUIRE(CoreRead(small, "s", 0, want.size()) == want);
+  INFO(landed << " of " << pushed << " ranges had landed when the sync "
+       "returned");
+  REQUIRE(landed < pushed);
+
+  if (big_synced) {
+    big_sync.Wait();
+    REQUIRE(big_sync->GetReturnCode() == 0);
+  }
+  // The rest lands too, and a sync of the other tag covers all of it.
+  auto rest = io.AsyncSyncTag(big, clio::run::PoolQuery::Local());
+  rest.Wait();
+  REQUIRE(rest->GetReturnCode() == 0);
+  for (int i = 0; i < kBig; ++i) {
+    REQUIRE(CoreRead(big, "a" + std::to_string(i), 0, 1 << 20) ==
+            Payload(1 << 20, static_cast<char>('a' + i)));
+  }
+  // Give the RAM tier its room back: the test cases share it.
+  for (const TagId &t : {big, small}) {
+    auto del = io.AsyncDelTag(t);
+    del.Wait();
+    REQUIRE(del->GetReturnCode() == 0);
+  }
+}
+
+TEST_CASE("ShmWtc - a sync waits for its own tag's writes, not for all",
+          "[cte][shm_wtc][sync]") {
+  SmallSyncAheadOfBig(false);
+}
+
+TEST_CASE("ShmWtc - a small tag's sync takes turns with a big one's",
+          "[cte][shm_wtc][sync]") {
+  SmallSyncAheadOfBig(true);
+}
+
+/**
+ * Land two big tags and a small one at the same time. Asked together
+ * (core::kSyncTogether), the big tag that lands first is answered only once
+ * the other has landed, so that their fsyncs share a flush of the drives; the
+ * small one never waits (#1821).
+ * @param together whether the requests carry kSyncTogether
+ */
+static void LandBigTagsTogether(bool together) {
+  namespace core = clio::cte::core;
+  constexpr int kLess = 80;  // MiB: big, even without the few being sent
+  constexpr int kMore = 100;
+  // flushed_ moves just after a tag counts as landed: a few ranges of slack.
+  constexpr clio::run::u64 kSlack = 8;
+  WtcFixture fx;
+  const clio::run::PoolId pool(together ? 593 : 594, 0);
+  CreateCache(pool, together ? "shm_wtc_together" : "shm_wtc_apart",
+              256ull << 20, false, 0, 0, core::kCtePoolId, 1ull << 20);
+  core::Client io(pool);
+  Connect(io, pool);
+  const wtc::Root *root = TestView(io.CacheKeys())->GetRoot();
+  const std::string prefix = together ? "wtc_tog_" : "wtc_apart_";
+  TagId less = MakeTag(io, prefix + "less");
+  TagId more = MakeTag(io, prefix + "more");
+  TagId small = MakeTag(io, prefix + "small");
+  std::atomic<int> done{0};
+  StalledDrive stall;
+  PutMany(io, less, 'a', kLess, &done);
+  PutMany(io, more, 'b', kMore, &done);
+  const std::string page = Payload(4096, 's');
+  REQUIRE(io.PutBlob(small, "s", 0, page.size(), page.data()) == 0);
+  const clio::run::u64 pushed = TestView(io.CacheKeys())->PushedNow();
+  const clio::run::u32 flags =
+      core::kSyncLandOnly | (together ? core::kSyncTogether : 0u);
+  auto land = [&](const TagId &tag) {
+    return io.AsyncSyncTag(tag, clio::run::PoolQuery::Local(), -1, nullptr,
+                           flags);
+  };
+  auto land_less = land(less);
+  auto land_more = land(more);
+  auto land_small = land(small);
+  // Let all three reach the cache before anything lands.
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  REQUIRE(stall.Resume());
+  land_small.Wait();
+  const clio::run::u64 at_small = root->flushed_.load();
+  land_less.Wait();
+  const clio::run::u64 at_less = root->flushed_.load();
+  land_more.Wait();
+  INFO("of " << pushed << " ranges, " << at_small << " had landed for the "
+       "small tag's answer and " << at_less << " for the first big one's");
+  REQUIRE(land_small->GetReturnCode() == 0);
+  REQUIRE(land_less->GetReturnCode() == 0);
+  REQUIRE(land_more->GetReturnCode() == 0);
+  REQUIRE(at_small < pushed);
+  if (together) {
+    REQUIRE(at_less + kSlack >= pushed);
+  } else {
+    REQUIRE(at_less + kSlack < pushed);
+  }
+  REQUIRE(CoreRead(small, "s", 0, page.size()) == page);
+  // Give the RAM tier its room back: the test cases share it.
+  for (const TagId &t : {less, more, small}) {
+    auto del = io.AsyncDelTag(t);
+    del.Wait();
+    REQUIRE(del->GetReturnCode() == 0);
+  }
+}
+
+TEST_CASE("ShmWtc - big files landing together are answered together",
+          "[cte][shm_wtc][sync]") {
+  LandBigTagsTogether(true);
+}
+
+TEST_CASE("ShmWtc - big files landing apart are answered as they land",
+          "[cte][shm_wtc][sync]") {
+  LandBigTagsTogether(false);
+}
+
 TEST_CASE("ShmWtc - extent mode keeps bytes in leased RAM-bdev granules",
           "[cte][shm_wtc][extents]") {
   WtcFixture fx;

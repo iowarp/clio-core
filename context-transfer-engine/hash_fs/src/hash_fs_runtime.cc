@@ -1636,9 +1636,11 @@ clio::run::TaskResume Runtime::AdvanceSize(
   }
   bool push = true;       // store the record and push it
   bool push_only = false; // push the attributes, store the record later
+  FsAttr after;           // what this container's own daemons may not know yet
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     StampSizePush(*task, fi.get());
+    InodeAttrLocked(*fi, &after);
     // A stand-in stores the record at once: its stream log stays here when
     // the home returns, which takes the size from the record.
     const bool stand_in = InodeHome(task->tag_packed_) != container_id_;
@@ -1654,6 +1656,8 @@ clio::run::TaskResume Runtime::AdvanceSize(
     }
   }
   size_hold.reset();
+  // A push tells them as well; without one nothing else would.
+  if (!push && !push_only) BumpInodeStat(task->tag_packed_, after);
   int ferr = 0;
   const clio::run::u64 adv_t1 = AdvNowUs();
   if (push_only) {
@@ -2410,6 +2414,7 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
   // way), not every record this container has dirty.
   const clio::run::u64 since = DirtySeq();
   bool push = false;
+  FsAttr after;
   {
     // Published AFTER every PutBlob completed, so the mirror can lag the
     // file but never lead it. The record is logged at close -- except when
@@ -2422,6 +2427,7 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     fi->ctime_ = LaterStamp(fi->ctime_, now);
     if (done != 0) NoteDataLocked(fi.get(), task->task_id_);
     fi->dirty_ = true;
+    InodeAttrLocked(*fi, &after);
     // A stand-in stores it before the ack as well (see AdvanceSize).
     const bool stand_in = InodeHome(FsPack(tag_id)) != container_id_;
     if (done != 0 && (stand_in || NeedSizePushLocked(*fi, end))) {
@@ -2431,6 +2437,7 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     }
   }
   size_hold.reset();
+  if (!push) BumpInodeStat(FsPack(tag_id), after);  // see AdvanceSize
   task->bytes_written_ = done;
   task->new_size_ = new_size;
   task->return_code_ = ok ? 0 : (no_space ? ENOSPC : EIO);

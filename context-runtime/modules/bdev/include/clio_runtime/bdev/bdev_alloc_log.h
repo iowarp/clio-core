@@ -190,6 +190,7 @@ class AllocatorLog {
     held_bytes_ = 0;
     version_ = 1;
     refused_ = false;
+    write_failed_ = false;
     if (!enabled_) {
       return true;  // Disabled: success, but nothing on disk.
     }
@@ -205,8 +206,7 @@ class AllocatorLog {
     }
     // Ensure the file exists so a later Flush()/append always has a target.
     CloseFileLocked();
-    file_ = std::fopen(path_.c_str(), "ab");
-    if (file_ == nullptr) {
+    if (!OpenAppendLocked()) {
       enabled_ = false;
       return false;
     }
@@ -402,6 +402,7 @@ class AllocatorLog {
       // data writes behind it (plain bdev 1 MiB writes ~350 MB/s on an NVMe
       // that does ~1.1 GB/s). Sequence numbers, not a flag: a caller must not
       // return while another thread's fdatasync of its records is in flight.
+      if (write_failed_) return false;  // a record is not in the file
       target = append_seq_;
       if (durable_seq_ >= target) return true;
       const int cur = ::fileno(file_);
@@ -467,10 +468,7 @@ class AllocatorLog {
       SyncDirOf(path_);
     }
     // Appends continue on whichever file now sits at path_.
-    file_ = std::fopen(path_.c_str(), "ab");
-    if (file_ == nullptr) {
-      enabled_ = false;
-    }
+    if (!OpenAppendLocked()) enabled_ = false;
   }
 
   /** Sync then close the file handle (flushes any buffered records). */
@@ -501,7 +499,7 @@ class AllocatorLog {
     return it->second;
   }
 
-  /** Number of fixed-size records currently on disk. */
+  /** Number of record slots in use on disk (SlotsFor leaves some empty). */
   clio::run::u64 records_on_disk() {
     std::lock_guard<std::mutex> lock(mu_);
     return records_on_disk_;
@@ -523,13 +521,10 @@ class AllocatorLog {
     return enabled_;
   }
 
-  /** On-disk file size in bytes (for tests). */
+  /** Bytes of records in the file, without zeros behind them (for tests). */
   clio::run::u64 file_size() {
     std::lock_guard<std::mutex> lock(mu_);
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (!fs::exists(path_, ec)) return 0;
-    return static_cast<clio::run::u64>(fs::file_size(path_, ec));
+    return end_;
   }
 
   /**
@@ -556,6 +551,13 @@ class AllocatorLog {
   std::vector<AllocLogRecord> buffer_;
   bool enabled_ = false;
   std::FILE *file_ = nullptr;  /**< Append handle, open while enabled */
+  /** Zeros written ahead of the records at a time (Linux only), about 1 MiB:
+   *  whole records, so that one appended at the file's end is still read. */
+  static constexpr clio::run::u64 kReserveBytes =
+      ((1ull << 20) / sizeof(AllocLogRecord)) * sizeof(AllocLogRecord);
+  clio::run::u64 end_ = 0;       /**< where the next record goes */
+  clio::run::u64 reserved_ = 0;  /**< the file's length: zeros from end_ on */
+  bool write_failed_ = false;    /**< a record did not reach the file (sticky) */
   bool unsynced_ = false;      /**< Appended since the last fsync */
   clio::run::u64 append_seq_ = 0;   /**< Bumped by every AppendLocked write */
   clio::run::u64 durable_seq_ = 0;  /**< append_seq_ covered by a completed sync */
@@ -580,7 +582,6 @@ class AllocatorLog {
   std::vector<GroupRec> group_cache_;
   std::vector<LiveBlock> empty_live_;
 
-  /** Write the buffer to the append handle (no fsync) and apply it. */
   /**
    * Start a compaction: fold buffered records into the model and render the
    * minimal record set (one kGroupOpen per live group, one kAlloc per live
@@ -672,23 +673,110 @@ class AllocatorLog {
     return std::fclose(f) == 0 && ok;
   }
 
+  /**
+   * Open the append handle at the end of the file. On Linux it is no O_APPEND
+   * handle: records go over the zeros ReserveLocked puts behind them.
+   * @return true on success
+   */
+  bool OpenAppendLocked() {
+    namespace fs = std::filesystem;
+    file_ = std::fopen(path_.c_str(), "ab");
+    if (file_ == nullptr) return false;
+    std::error_code ec;
+    end_ = static_cast<clio::run::u64>(fs::file_size(path_, ec));
+    if (ec) end_ = 0;
+    reserved_ = end_;
+#ifdef __linux__
+    std::fclose(file_);  // it only created the file
+    file_ = std::fopen(path_.c_str(), "r+b");
+    if (file_ == nullptr) return false;
+    if (ec || std::fseek(file_, static_cast<long>(end_), SEEK_SET) != 0) {
+      CloseFileLocked();
+      return false;
+    }
+#endif
+    return true;
+  }
+
+  /**
+   * Write zeros ahead when the next records would make the file longer. A
+   * file that keeps its length is synced without the file system's metadata,
+   * and the drive takes such syncs of several files together. Replay takes
+   * the zeros for the end. Best effort: without them the records extend it.
+   * @param bytes length of the records about to be written
+   */
+  void ReserveLocked(clio::run::u64 bytes) {
+#ifdef __linux__
+    if (end_ + bytes <= reserved_) return;
+    const std::string zeros(bytes + kReserveBytes, '\0');
+    const ssize_t n = ::pwrite(::fileno(file_), zeros.data(), zeros.size(),
+                               static_cast<off_t>(end_));
+    if (n > 0) reserved_ = std::max<clio::run::u64>(reserved_, end_ + n);
+#else
+    (void)bytes;
+#endif
+  }
+
+  /**
+   * Lay records out so that none crosses a disk sector: a zero record, which
+   * replay skips, fills a slot that would. Records have no checksum, and a
+   * power loss can keep one sector of a write and not the next: the rest of
+   * a record would then read as zeros, "free offset 0" for one.
+   * @param at where in the file the first one goes
+   * @param recs the records
+   * @return what to write there
+   */
+  static std::vector<AllocLogRecord> SlotsFor(
+      clio::run::u64 at, const std::vector<AllocLogRecord> &recs) {
+    constexpr clio::run::u64 kSector = 512;
+    std::vector<AllocLogRecord> slots;
+    slots.reserve(recs.size() + recs.size() / 8 + 1);
+    for (const AllocLogRecord &rec : recs) {
+      if (at % kSector + sizeof(rec) > kSector) {
+        slots.push_back(AllocLogRecord{});
+        at += sizeof(rec);
+      }
+      slots.push_back(rec);
+      at += sizeof(rec);
+    }
+    return slots;
+  }
+
+  /** Write the buffer to the append handle (no fsync) and apply it. */
   void AppendLocked() {
     if (!enabled_ || buffer_.empty() || file_ == nullptr) return;
-    std::fwrite(buffer_.data(), sizeof(AllocLogRecord), buffer_.size(), file_);
-    std::fflush(file_);
+    const std::vector<AllocLogRecord> slots = SlotsFor(end_, buffer_);
+    const clio::run::u64 bytes = slots.size() * sizeof(AllocLogRecord);
+    ReserveLocked(bytes);
+    if (std::fwrite(slots.data(), sizeof(AllocLogRecord), slots.size(),
+                    file_) != slots.size() ||
+        std::fflush(file_) != 0) {
+      if (!write_failed_) {
+        HLOG(kError, "Allocator log {}: write failed ({}); every sync of it "
+             "fails until a restart", path_, std::strerror(errno));
+      }
+      write_failed_ = true;
+    }
+    end_ += bytes;
     if (compacting_) tail_.insert(tail_.end(), buffer_.begin(), buffer_.end());
     for (const auto &rec : buffer_) {
       ApplyRecordLocked(rec);
     }
-    records_on_disk_ += buffer_.size();
+    records_on_disk_ += slots.size();
     buffer_.clear();
     unsynced_ = true;
     ++append_seq_;
   }
 
-  /** Close the append handle if open. */
+  /** Close the append handle if open, cutting the zeros behind the records. */
   void CloseFileLocked() {
     if (file_ != nullptr) {
+#ifdef __linux__
+      if (reserved_ > end_ && !write_failed_ &&
+          ::ftruncate(::fileno(file_), static_cast<off_t>(end_)) == 0) {
+        reserved_ = end_;
+      }
+#endif
       std::fclose(file_);
       file_ = nullptr;
     }
@@ -804,7 +892,7 @@ class AllocatorLog {
     std::fclose(f);
     if (refused_) return;
     records_on_disk_ = good;
-    CutTailLocked(good * sizeof(AllocLogRecord));
+    CutTailLocked(good * sizeof(AllocLogRecord), unknown != 0);
   }
 
   /**
@@ -826,14 +914,17 @@ class AllocatorLog {
   /**
    * Cut the file after its last readable record.
    * @param bytes length to keep
+   * @param garbage whether what follows is more than zeros written ahead
    */
-  void CutTailLocked(clio::run::u64 bytes) {
+  void CutTailLocked(clio::run::u64 bytes, bool garbage) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const clio::run::u64 size = fs::file_size(path_, ec);
     if (ec || size <= bytes) return;
-    HLOG(kWarning, "Allocator log {}: cut {} unreadable byte(s) off its end "
-         "(torn by a crash)", path_, size - bytes);
+    if (garbage || size - bytes < sizeof(AllocLogRecord)) {
+      HLOG(kWarning, "Allocator log {}: cut {} unreadable byte(s) off its end "
+           "(torn by a crash)", path_, size - bytes);
+    }
     fs::resize_file(path_, bytes, ec);
   }
 

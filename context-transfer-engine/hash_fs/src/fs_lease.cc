@@ -69,12 +69,12 @@ constexpr clio::run::u64 kSlowRevokeMs = 2000;
 
 namespace {
 /** Revokes queued, by [kind][owed][own] (CLIO_HASH_FS_STATS_S). */
-std::atomic<clio::run::u64> g_revoke_counts[6][2][2];
+std::atomic<clio::run::u64> g_revoke_counts[7][2][2];
 }  // namespace
 
 std::string RevokeCountsLine() {
   std::string line;
-  for (int k = 1; k < 6; ++k) {
+  for (int k = 1; k < 7; ++k) {
     for (int o = 0; o < 2; ++o) {
       for (int w = 0; w < 2; ++w) {
         const clio::run::u64 n = g_revoke_counts[k][o][w].exchange(0);
@@ -105,7 +105,7 @@ void Runtime::QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
   r.own_ = (cur != nullptr && d.pid_ != 0 && cur->task_id_.pid_ == d.pid_ &&
             cur->task_id_.node_id_ == d.node_) ? 1u : 0u;
   const clio::run::u64 seq = r.seq_;
-  if (kind < 6) {
+  if (kind < 7) {
     g_revoke_counts[kind][owe && cur != nullptr ? 1 : 0][r.own_ ? 1 : 0]
         .fetch_add(1, std::memory_order_relaxed);
   }
@@ -135,7 +135,8 @@ void Runtime::OwePendingAttrRevokesLocked(clio::run::u64 id) {
   if (cur == nullptr) return;
   for (auto &[daemon, d] : daemons_) {
     for (const LeaseRevoke &r : d.queue_) {
-      if (r.kind_ == kRevokeAttr && r.id_ == id && r.seq_ > d.acked_) {
+      if ((r.kind_ == kRevokeAttr || r.kind_ == kRevokeStat) && r.id_ == id &&
+          r.seq_ > d.acked_) {
         task_revokes_[cur].push_back(r.seq_);
       }
     }
@@ -148,15 +149,42 @@ void Runtime::RevokeAttrLeases(clio::run::u64 id, bool owe) {
   // same attributes not yet acked: that daemon's lease is already gone from
   // the table, but its kernel may still hold what the revoke drops.
   if (owe) OwePendingAttrRevokesLocked(id);
+  const clio::run::u64 now = SteadyMs();
+  for (auto *table : {&attr_leases_, &xattr_leases_}) {
+    auto it = table->find(id);
+    if (it == table->end()) continue;
+    for (const auto &[daemon, until] : it->second) {
+      if (until > now) {
+        QueueRevokeLocked(daemon, kRevokeAttr, id, "", until, owe);
+      }
+    }
+    table->erase(it);  // revoked: the daemon leases it again to cache it
+  }
+}
+
+void Runtime::RevokeStatLeases(clio::run::u64 id) {
+  std::lock_guard<std::mutex> g(lease_mu_);
+  OwePendingAttrRevokesLocked(id);  // as RevokeAttrLeases
   auto it = attr_leases_.find(id);
   if (it == attr_leases_.end()) return;
   const clio::run::u64 now = SteadyMs();
+  LeaseHolders &left = xattr_leases_[id];
   for (const auto &[daemon, until] : it->second) {
-    if (until > now) {
-      QueueRevokeLocked(daemon, kRevokeAttr, id, "", until, owe);
-    }
+    if (until <= now) continue;
+    QueueRevokeLocked(daemon, kRevokeStat, id, "", until);
+    left[daemon] = until;
   }
-  attr_leases_.erase(it);  // revoked: the daemon leases it again to cache it
+  if (left.empty()) xattr_leases_.erase(id);
+  attr_leases_.erase(it);
+}
+
+void Runtime::GrantAttrLeaseLocked(clio::run::u64 id, clio::run::u64 daemon,
+                                   clio::run::u64 until) {
+  attr_leases_[id][daemon] = until;
+  auto it = xattr_leases_.find(id);
+  if (it == xattr_leases_.end()) return;
+  it->second.erase(daemon);  // the new lease covers that answer too
+  if (it->second.empty()) xattr_leases_.erase(it);
 }
 
 void Runtime::CheckPageWatch(clio::run::u64 id,
@@ -262,7 +290,7 @@ void Runtime::RevokeDirLeases(clio::run::u64 dir) {
   // Each holder of either lease gets one kRevokeDir, owed until the later
   // of its two leases ends.
   std::unordered_map<clio::run::u64, clio::run::u64> owed;
-  for (auto *table : {&attr_leases_, &entry_leases_}) {
+  for (auto *table : {&attr_leases_, &xattr_leases_, &entry_leases_}) {
     auto it = table->find(dir);
     if (it == table->end()) continue;
     for (const auto &[daemon, until] : it->second) {
@@ -307,7 +335,7 @@ void Runtime::RevokeAllLeases() {
       if (w.until_ > now) latest[daemon] = std::max(latest[daemon], w.until_);
     }
   }
-  for (auto *table : {&attr_leases_, &entry_leases_}) {
+  for (auto *table : {&attr_leases_, &xattr_leases_, &entry_leases_}) {
     for (const auto &[id, holders] : *table) {
       for (const auto &[daemon, until] : holders) {
         if (until > now) latest[daemon] = std::max(latest[daemon], until);
@@ -415,7 +443,7 @@ bool Runtime::AcksAfterRevokes(clio::run::u32 method,
 }
 
 void Runtime::DropDaemonLocked(clio::run::u64 daemon) {
-  for (auto *table : {&attr_leases_, &entry_leases_}) {
+  for (auto *table : {&attr_leases_, &xattr_leases_, &entry_leases_}) {
     for (auto it = table->begin(); it != table->end();) {
       it->second.erase(daemon);
       it = it->second.empty() ? table->erase(it) : std::next(it);
@@ -481,7 +509,7 @@ void Runtime::GrantGetattrLease(GetattrTask *task, clio::run::u64 id) {
   daemons_[task->lease_daemon_].last_seen_ms_ = now;
   const clio::run::u32 ms =
       std::clamp<clio::run::u32>(task->lease_ms_, 1u, kMaxDaemonLeaseMs);
-  attr_leases_[id][task->lease_daemon_] = now + ms;
+  GrantAttrLeaseLocked(id, task->lease_daemon_, now + ms);
   task->attr_ms_ = ms;
   // The earliest grant of the task: its name lease, when it took one first
   // (GrantGetattrNameLease runs before the name is read).
@@ -537,10 +565,10 @@ void Runtime::GrantChangeLeases(clio::run::u64 daemon, clio::run::u32 ms,
   }
   const clio::run::u32 lms =
       std::clamp<clio::run::u32>(ms, 1u, kMaxDaemonLeaseMs);
-  attr_leases_[dir][daemon] = now + lms;
+  GrantAttrLeaseLocked(dir, daemon, now + lms);
   out->dir_ms_ = lms;
   if (file != 0) {
-    attr_leases_[file][daemon] = now + lms;
+    GrantAttrLeaseLocked(file, daemon, now + lms);
     out->attr_ms_ = lms;
   }
   leases_live_.store(true, std::memory_order_release);
@@ -588,16 +616,25 @@ clio::run::TaskResume Runtime::Lease(clio::run::shared_ptr<LeaseTask> &task) {
     auto &table = task->kind_ == kLeaseAttr ? attr_leases_ : entry_leases_;
     if (task->op_ == kLeaseRelease) {
       for (clio::run::u64 id : ids) {
-        auto it = table.find(id);
-        if (it == table.end()) continue;
-        it->second.erase(task->daemon_);
-        if (it->second.empty()) table.erase(it);
+        for (auto *t : {&table, &xattr_leases_}) {
+          if (t == &xattr_leases_ && task->kind_ != kLeaseAttr) continue;
+          auto it = t->find(id);
+          if (it == t->end()) continue;
+          it->second.erase(task->daemon_);
+          if (it->second.empty()) t->erase(it);
+        }
       }
       CLIO_CO_RETURN;
     }
     const clio::run::u32 ms =
         std::clamp<clio::run::u32>(task->ms_, 1u, kMaxDaemonLeaseMs);
-    for (clio::run::u64 id : ids) table[id][task->daemon_] = now + ms;
+    for (clio::run::u64 id : ids) {
+      if (task->kind_ == kLeaseAttr) {
+        GrantAttrLeaseLocked(id, task->daemon_, now + ms);
+      } else {
+        table[id][task->daemon_] = now + ms;
+      }
+    }
     task->granted_ms_ = ms;
     leases_live_.store(true, std::memory_order_release);
   }

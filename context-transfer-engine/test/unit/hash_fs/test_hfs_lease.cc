@@ -40,7 +40,9 @@
  *    callback returned (attribute and entry revokes);
  *  - a holder that never polls delays a change only until its lease ends;
  *  - a released lease is not waited for;
- *  - a lease on a file's pages is revoked by other clients' data only.
+ *  - a lease on a file's pages is revoked by other clients' data only;
+ *  - a file that grows is revoked once, and "it has no extended attributes"
+ *    stays leased until one is set.
  */
 
 #include <fcntl.h>
@@ -270,6 +272,69 @@ void CheckPageLeases(clio::cte::hash_fs::Client *cfs, const fs::path &work) {
   holder.Stop();
 }
 
+/** Revokes of one file a lease holder saw. */
+struct FileRevokes {
+  std::atomic<int> stat{0};  ///< kRevokeStat
+  std::atomic<int> attr{0};  ///< kRevokeAttr (or everything)
+};
+
+/**
+ * A file that grows costs a daemon caching its attributes one kRevokeStat,
+ * before the write is acknowledged; the lease then covers "no extended
+ * attributes" only, which setting one revokes before it is acknowledged.
+ * @param cfs the client
+ */
+void CheckGrowingFile(clio::cte::hash_fs::Client *cfs) {
+  using clio::cte::hash_fs::kLeaseAttr;
+  const std::vector<char> data(4096, 'g');
+  const int fd = cfs->OpenFd("/grow", O_CREAT | O_RDWR, 0644);
+  REQUIRE(fd >= 0);
+  const clio::run::u64 id = InoOf(cfs, "/grow");
+  REQUIRE(id != 0);
+  FileRevokes seen;
+  LeaseHolder holder(*cfs, [&](const std::vector<LeaseRevoke> &revs) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(kCallbackMs));
+    for (const LeaseRevoke &r : revs) {
+      if (r.kind_ == clio::cte::hash_fs::kRevokeAll ||
+          (r.kind_ == clio::cte::hash_fs::kRevokeAttr && r.id_ == id)) {
+        seen.attr.fetch_add(1);
+      } else if (r.kind_ == clio::cte::hash_fs::kRevokeStat && r.id_ == id) {
+        seen.stat.fetch_add(1);
+      }
+    }
+  });
+  holder.Start(200);
+  REQUIRE(holder.Lease(kLeaseAttr, {id}, 10000) != 0);
+
+  INFO("a growing write is seen at the holder before it is acknowledged");
+  REQUIRE(cfs->PwriteFd(fd, data.data(), data.size(), 0) == 4096);
+  REQUIRE(seen.stat.load() == 1);
+  REQUIRE(seen.attr.load() == 0);
+
+  INFO("the next ones revoke nothing and wait for nobody");
+  const long long t0 = NowMs();
+  for (int i = 1; i < 6; ++i) {
+    REQUIRE(cfs->PwriteFd(fd, data.data(), data.size(), i * 4096) == 4096);
+  }
+  const long long took = NowMs() - t0;
+  std::printf("lease: 5 more growing writes took %lld ms\n", took);
+  REQUIRE(took < kCallbackMs);
+  REQUIRE(seen.stat.load() == 1);
+
+  INFO("an extended attribute ends what the lease still covered");
+  REQUIRE(cfs->SetxattrPath("/grow", "user.x", "1", 0) == 0);
+  REQUIRE(seen.attr.load() == 1);
+
+  INFO("with one set, a growing write revokes everything");
+  REQUIRE(holder.Lease(kLeaseAttr, {id}, 10000) != 0);
+  REQUIRE(cfs->PwriteFd(fd, data.data(), data.size(), 6 * 4096) == 4096);
+  REQUIRE(seen.attr.load() == 2);
+  REQUIRE(seen.stat.load() == 1);
+
+  REQUIRE(cfs->CloseFd(fd) == 0);
+  holder.Stop();
+}
+
 }  // namespace
 
 TEST_CASE("hash_fs lease helper: another client's write",
@@ -387,6 +452,7 @@ TEST_CASE("hash_fs daemon leases: grant, revoke before ack, expiry",
   holder_a.Stop();
   holder_c.Stop();
   CheckPageLeases(cfs, work);
+  CheckGrowingFile(cfs);
   server.Stop();
   fs::remove_all(work);
 }

@@ -191,11 +191,12 @@ bool Runtime::Superseded(const wtc::DirtyRange &r) const {
 
 std::vector<FlushRecord> Runtime::PopAndCoalesce(
     clio::run::u64 *popped,
-    std::unordered_map<clio::run::u32, clio::run::u32> *skipped) {
+    std::unordered_map<clio::run::u32, clio::run::u32> *skipped,
+    std::unordered_map<clio::run::u64, clio::run::u64> *tags) {
   std::vector<wtc::DirtyRange> rs;
   clio::run::u64 bytes = 0;
   clio::run::u64 n = 0;
-  wtc::DirtyRange r{};
+  StagedRange sr;
   DrainToStage();
   // Lock order: stage_mu_ -> dead_mu_ (TagDead below). Nothing may wait for
   // stage_mu_ while holding dead_mu_ (DeleteBarrier drains first).
@@ -204,9 +205,9 @@ std::vector<FlushRecord> Runtime::PopAndCoalesce(
   // (older generation, covered range) is retired with this batch instead of
   // being resent, and does not count against the batch budget.
   while (rs.size() < kMaxRangesPerFlush && n < kMaxPopsPerFlush &&
-         bytes < config_.flush_batch_bytes_ && !stage_.empty()) {
-    r = stage_.front();
-    stage_.pop_front();
+         bytes < config_.flush_batch_bytes_ && PopStagedLocked(&sr)) {
+    const wtc::DirtyRange &r = sr.r_;
+    (*tags)[sr.tag_] = sr.seq_;
     ++n;
     // Counted before the dead check: DeleteBarrier marks a tag dead, then
     // waits for every range counted so far -- one counted later sees it.
@@ -489,7 +490,7 @@ clio::run::u64 Runtime::SendGroups(
           Context());
       if (!local) t->method_ = Method::kHomeFlush;
       if (WtcTrace()) {
-        HLOG(kInfo, "[WTC-TRACE] t={} flush from={} home={} recs={} bytes={} "
+        HLOG(kInfo, "[WTC-TRACE] t={:.3f} flush from={} home={} recs={} bytes={} "
              "first={}.{}/{}", WallMs(), container_id_, g.first, sh.size(),
              staged[g.first], sh.front().tag_id_.major_,
              sh.front().tag_id_.minor_, sh.front().blob_name_);
@@ -517,7 +518,7 @@ clio::run::TaskResume Runtime::LandGroups(
     for (size_t i = 0; i < futs.size(); ++i) {
       CLIO_CO_AWAIT(futs[i]);
       if (WtcTrace()) {
-        HLOG(kInfo, "[WTC-TRACE] t={} flush-done from={} home={} rc={} "
+        HLOG(kInfo, "[WTC-TRACE] t={:.3f} flush-done from={} home={} rc={} "
              "first_rc={}", WallMs(), container_id_, homes[i],
              futs[i]->GetReturnCode(), futs[i]->first_rc_);
       }
@@ -596,7 +597,7 @@ clio::run::TaskResume Runtime::LaunchBatch(bool *launched) {
   *launched = false;
   {
     InflightBatch b;
-    b.recs_ = PopAndCoalesce(&b.popped_, &b.skipped_);
+    b.recs_ = PopAndCoalesce(&b.popped_, &b.skipped_, &b.tags_);
     if (b.popped_ != 0) {
       // A blob still landing in an older batch: land those first, so this
       // batch stages (and lands) the blob's newer bytes after them.
@@ -621,7 +622,7 @@ clio::run::TaskResume Runtime::LaunchBatch(bool *launched) {
       }
       for (const FlushRecord &fr : b.recs_) ++inflight_slots_[fr.slot_];
       if (WtcTrace()) {
-        HLOG(kInfo, "[WTC-TRACE] t={} launch pinned={} ranges={} recs={} "
+        HLOG(kInfo, "[WTC-TRACE] t={:.3f} launch pinned={} ranges={} recs={} "
              "bytes={} landed_first={} waited_ms={} send_ms={} inflight={}",
              WallMs(), b.pinned_, b.popped_, b.recs_.size(), b.bytes_,
              landed_first, waited_ns / 1e6,
@@ -710,6 +711,15 @@ clio::run::TaskResume Runtime::LandOldest() {
     root->stats_.flush_batches_.fetch_add(b.futs_.size());
     root->stats_.flush_ranges_.fetch_add(b.popped_);
     root->stats_.flush_bytes_.fetch_add(b.bytes_);
+    {
+      std::lock_guard<std::mutex> g(stage_mu_);
+      for (const auto &t : b.tags_) {
+        auto it = open_tags_.find(t.first);
+        if (it == open_tags_.end()) continue;
+        it->second.landed_ = t.second;
+        if (it->second.landed_ == it->second.staged_) open_tags_.erase(it);
+      }
+    }
     // Oldest-first retirement keeps flushed_ a prefix of the pop order.
     root->flushed_.fetch_add(b.popped_, std::memory_order_acq_rel);
     flush_active_.fetch_sub(1);
@@ -724,19 +734,108 @@ void Runtime::DrainToStage(bool force) {
   std::lock_guard<std::mutex> g(stage_mu_);
   // Everything published now: each queue holds at most qdepth_ ranges.
   view_.Drain(&got, ~static_cast<size_t>(0), force);
-  for (const wtc::DirtyRange &x : got) stage_.push_back(x);
-  staged_total_.fetch_add(got.size(), std::memory_order_seq_cst);
+  clio::run::u64 seq = staged_total_.load(std::memory_order_relaxed);
+  for (const wtc::DirtyRange &x : got) {
+    clio::run::u32 major = 0;
+    clio::run::u32 minor = 0;
+    const clio::run::u64 tag = view_.SlotTag(x.slot_, &major, &minor)
+                                   ? TagKey(major, minor) : kNoTag;
+    // A tag's first range: all before it counts as landed, so that a barrier
+    // taken on the tag earlier, and met since, stays met.
+    auto it = open_tags_.try_emplace(tag, TagProgress{seq, seq}).first;
+    it->second.staged_ = ++seq;
+    auto w = waited_.find(tag);
+    (w != waited_.end() ? w->second : stage_).push_back({x, tag, seq});
+  }
+  staged_total_.store(seq, std::memory_order_seq_cst);
 }
 
-clio::run::u64 Runtime::BarrierTarget() {
-  // Forced, so the count is read under stage_mu_. Unforced, DrainToStage
+LandTargets Runtime::FullBarrier() {
+  // Forced, so what is staged is read under stage_mu_. Unforced, DrainToStage
   // returns without the lock when the queues look empty -- and they do
   // while another drain (the flusher's) has advanced the queue heads but
-  // not yet added those ranges to staged_total_. A barrier read in that
-  // window missed ranges published before it: GetTagSize then reached the
-  // core before a buffered write landed and cached the old size (#1492).
+  // not yet staged those ranges. A barrier read in that window missed ranges
+  // published before it: GetTagSize then reached the core before a buffered
+  // write landed and cached the old size (#1492).
   DrainToStage(/*force=*/true);
-  return staged_total_.load(std::memory_order_seq_cst);
+  std::lock_guard<std::mutex> g(stage_mu_);
+  LandTargets t;
+  t.reserve(open_tags_.size());
+  for (const auto &e : open_tags_) t.emplace_back(e.first, e.second.staged_);
+  return t;
+}
+
+LandTargets Runtime::TagBarrier(const TagId &tag) {
+  DrainToStage(/*force=*/true);  // as in FullBarrier
+  const clio::run::u64 key = TagKey(tag.major_, tag.minor_);
+  LandTargets t;
+  std::lock_guard<std::mutex> g(stage_mu_);
+  // A range of a tag nobody could read may be this one's.
+  for (const clio::run::u64 k : {key, kNoTag}) {
+    auto it = open_tags_.find(k);
+    if (it == open_tags_.end()) continue;
+    t.emplace_back(k, it->second.staged_);
+    if (waited_.count(k) != 0) continue;
+    std::deque<StagedRange> own;
+    std::deque<StagedRange> rest;
+    for (const StagedRange &s : stage_) {
+      (s.tag_ == k ? own : rest).push_back(s);
+    }
+    if (own.empty()) continue;  // all of them are being written already
+    stage_.swap(rest);
+    waited_[k] = std::move(own);
+    turns_.push_back(k);
+  }
+  return t;
+}
+
+clio::run::u64 Runtime::WaitedBytes(const TagId &tag) const {
+  std::lock_guard<std::mutex> g(stage_mu_);
+  auto it = waited_.find(TagKey(tag.major_, tag.minor_));
+  if (it == waited_.end()) return 0;
+  clio::run::u64 bytes = 0;
+  for (const StagedRange &s : it->second) bytes += s.r_.size_;
+  return bytes;
+}
+
+bool Runtime::Landed(LandTargets *t) {
+  std::lock_guard<std::mutex> g(stage_mu_);
+  while (!t->empty()) {
+    auto it = open_tags_.find(t->back().first);
+    if (it != open_tags_.end() && it->second.landed_ < t->back().second) {
+      return false;
+    }
+    t->pop_back();
+  }
+  return true;
+}
+
+bool Runtime::PopStagedLocked(StagedRange *r) {
+  if (turn_left_ == 0 && !turns_.empty()) {
+    oldest_turn_ = ++turn_no_ % kOldestTurn == 0;
+    turn_left_ = kTurnBytes;
+  }
+  const bool oldest = turns_.empty() || (oldest_turn_ && !stage_.empty());
+  if (oldest) {
+    if (stage_.empty()) return false;
+    *r = stage_.front();
+    stage_.pop_front();
+    turn_left_ -= std::min(turn_left_, r->r_.size_);
+    return true;
+  }
+  auto it = waited_.find(turns_.front());
+  *r = it->second.front();
+  it->second.pop_front();
+  turn_left_ -= std::min(turn_left_, r->r_.size_);
+  if (it->second.empty()) {
+    waited_.erase(it);
+    turns_.pop_front();
+    turn_left_ = 0;
+  } else if (turn_left_ == 0) {
+    turns_.push_back(turns_.front());
+    turns_.pop_front();
+  }
+  return true;
 }
 
 bool Runtime::NothingToFlush() const {
@@ -1337,7 +1436,7 @@ clio::run::TaskResume Runtime::HomeFlush(clio::run::shared_ptr<HomeFlushTask> &t
     const clio::run::u32 writer = task->route_tag_id_.major_;
     const unsigned long long ev_home0 = clio::run::evlat::Now();
     if (WtcTrace()) {
-      HLOG(kInfo, "[WTC-TRACE] t={} homeflush-recv at={} writer={}", WallMs(),
+      HLOG(kInfo, "[WTC-TRACE] t={:.3f} homeflush-recv at={} writer={}", WallMs(),
            container_id_, writer);
     }
     std::vector<MultiPutDesc> descs =
@@ -1357,7 +1456,7 @@ clio::run::TaskResume Runtime::HomeFlush(clio::run::shared_ptr<HomeFlushTask> &t
                                 task.template Cast<clio::run::Task>()));
     task->method_ = Method::kHomeFlush;
     if (WtcTrace()) {
-      HLOG(kInfo, "[WTC-TRACE] t={} homeflush at={} writer={} recs={} rc={} "
+      HLOG(kInfo, "[WTC-TRACE] t={:.3f} homeflush at={} writer={} recs={} rc={} "
            "first_rc={} first={}.{}/{}", WallMs(), container_id_, writer, descs.size(),
            task->GetReturnCode(), task->first_rc_,
            descs.empty() ? 0u : descs.front().tag_id_.major_,

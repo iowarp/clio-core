@@ -1409,6 +1409,21 @@ class Runtime : public clio::run::Container {
     if (leases_live_.load(std::memory_order_acquire)) RevokeAttrLeases(dir);
   }
   /**
+   * The attributes of inode `a.id_` changed here to `a`, or grew past them:
+   * as BumpDirGen, but when `a` is a file without extended attributes the
+   * daemons keep that answer (kRevokeStat).
+   * @param packed the inode
+   * @param a its attributes after the change
+   */
+  void BumpInodeStat(clio::run::u64 packed, const FsAttr &a) {
+    if (!leases_live_.load(std::memory_order_acquire)) return;
+    if (a.type_ == kFsTypeFile && a.has_xattr_ == 0) {
+      RevokeStatLeases(packed);
+    } else {
+      RevokeAttrLeases(packed);
+    }
+  }
+  /**
    * The entries of directory `dir` changed here (a create, unlink, rename,
    * split): its mtime and size moved. With several containers the daemons'
    * attribute leases on it are revoked WITHOUT revoke-before-ack: another
@@ -1578,6 +1593,22 @@ class Runtime : public clio::run::Container {
    *        BumpDirEntriesChanged)
    */
   void RevokeAttrLeases(clio::run::u64 id, bool owe = true);
+  /**
+   * A file without extended attributes changed here: revoke every daemon's
+   * attribute lease on it, except for the answer that it has none
+   * (kRevokeStat). The lease then covers only that answer (xattr_leases_)
+   * until the daemon takes another. Callable where RevokeAttrLeases is.
+   * @param id inode id
+   */
+  void RevokeStatLeases(clio::run::u64 id);
+  /**
+   * Record a daemon's attribute lease (lease_mu_ held).
+   * @param id inode id
+   * @param daemon the holder
+   * @param until lease end (steady ms)
+   */
+  void GrantAttrLeaseLocked(clio::run::u64 id, clio::run::u64 daemon,
+                            clio::run::u64 until);
   /**
    * The current task also waits for every attribute revoke of `id` queued
    * earlier without a wait and not yet acked (lease_mu_ held).
@@ -4535,6 +4566,9 @@ class Runtime : public clio::run::Container {
   std::mutex lease_mu_;  ///< guards the members below (a leaf lock)
   std::unordered_map<clio::run::u64, DaemonLeases> daemons_;
   std::unordered_map<clio::run::u64, LeaseHolders> attr_leases_;   ///< by id
+  /** By id: attribute leases left covering only "it has no extended
+   *  attributes" after a kRevokeStat. */
+  std::unordered_map<clio::run::u64, LeaseHolders> xattr_leases_;
   std::unordered_map<clio::run::u64, LeaseHolders> entry_leases_;  ///< by dir
   /** One daemon's kLeasePages on a file. */
   struct PageWatch {
