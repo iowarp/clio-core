@@ -410,6 +410,11 @@ class Runtime : public clio::cte::core::CoreInterposer {
 
   /** @return the sizes of the lists about copies, as JSON */
   std::string CopyLists();
+  /** @return JSON members for CopyLists(): what the sweep is doing, and what
+   *  keeps it from sending the copies what they missed */
+  std::string WhyNotCaughtUp();
+  /** Note what the sweep does from now on. @param step a string literal */
+  void SweepStep(const char *step);
 
   /** Delete `holder`'s copy of a blob this owner no longer has.
    *  @param tag the blob's tag
@@ -1350,6 +1355,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::u64 owner_log_compact_at_ = kHandoffCompactBytes;
   /** OwedBlobs::Unsettled(), read without the lock. */
   std::atomic<bool> unsettled_{false};
+  std::atomic<const char *> sweep_step_{"not started"};  ///< SweepStep()
+  std::atomic<clio::run::u64> sweep_step_ms_{0};  ///< when, steady clock
   /** IpcManager::LeaseLapses() that NoteUnreachableLocked has dealt with. */
   std::atomic<clio::run::u64> lapses_seen_{0};
   bool is_restart_ = false;

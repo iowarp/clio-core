@@ -456,7 +456,29 @@ std::string Runtime::CopyLists() {
   const size_t missed = missed_.Size();
   return "{\"missed\": " + std::to_string(missed) +
          ", \"unknown\": " + std::to_string(missed_.NumUnknown()) +
-         ", \"compared\": " + std::to_string(compare_.Size()) + "}";
+         ", \"compared\": " + std::to_string(compare_.Size()) +
+         (missed == 0 ? std::string() : WhyNotCaughtUp()) + "}";
+}
+
+std::string Runtime::WhyNotCaughtUp() {
+  const clio::run::u64 now = static_cast<clio::run::u64>(SteadyNow()) / 1000000;
+  std::string s = std::string(", \"sweep\": \"") + sweep_step_.load() +
+                  "\", \"sweep_step_ms\": " +
+                  std::to_string(now - sweep_step_ms_.load());
+  s += std::string(", \"round\": ") + (OwedRound() ? "1" : "0");
+  s += std::string(", \"unsettled\": ") + (unsettled_.load() ? "1" : "0");
+  s += std::string(", \"exposed\": ") + (Exposed() ? "1" : "0");
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  for (const auto &bo : remirror_backoff_) {
+    s += ", \"backoff_ms_" + std::to_string(bo.first) +
+         "\": " + std::to_string(bo.second.second);
+  }
+  return s;
+}
+
+void Runtime::SweepStep(const char *step) {
+  sweep_step_ms_.store(static_cast<clio::run::u64>(SteadyNow()) / 1000000);
+  sweep_step_.store(step);
 }
 
 clio::run::TaskResume Runtime::DeleteCopy(TagId tag, std::string name,
@@ -1427,9 +1449,13 @@ clio::run::TaskResume Runtime::HandoffSweep(
   CLIO_TASK_BODY_BEGIN
   DropForLateHandbacks();
   SettlePendingPulls();
+  SweepStep("marks");
   CLIO_CO_AWAIT(StepMarks());
+  SweepStep("store ids");
   CLIO_CO_AWAIT(StepStoreIds());
+  SweepStep("peer stores");
   CLIO_CO_AWAIT(StepPeerStores());
+  SweepStep("lists");
   {
     std::lock_guard<std::mutex> g(owed_->mu_);
     StepOwedLocked();
@@ -1439,6 +1465,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
     std::lock_guard<std::mutex> g(handoff_mu_);
     for (const auto &kv : handoff_) owners.push_back(kv.first);
   }
+  SweepStep("hand back");
   for (clio::run::u32 owner : owners) {
     if (!ContainerAlive(owner)) continue;
     clio::run::u32 pushed = 0;
@@ -1448,6 +1475,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
            pushed, owner);
     }
   }
+  SweepStep("catch up");
   {
     // Copy holders that missed mirrors while down, now back: re-copy those
     // blobs from this owner's primary -- once every stand-in's change has
@@ -1459,6 +1487,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
     }
     for (const auto &work : todo) CLIO_CO_AWAIT(CatchUpHolder(work));
   }
+  SweepStep("idle");
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
