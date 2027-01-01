@@ -4860,7 +4860,9 @@ def t_stale_copy_stands_in(ctx):
       final[p] = (_SZ_STEPS * _SZ_STEP, k)
       ctx.ok(live[0], 'close', h=_grow_synced(ctx, live[0], p, k))
   _down_and_dead(ctx, home)
-  _bring_back(ctx, copy)
+  # Its copies of the root directory may be old too: then it has no mount.
+  up = _refuse_start(ctx, copy)
+  ctx.metrics['mounted_while_home_down'] = int(up)
 
   def look(nodes):
     """@return (old, failed) as lists of 'node kind path'"""
@@ -4876,13 +4878,16 @@ def t_stale_copy_stands_in(ctx):
           old.append(f'{what} ({r["ret"]["size"]} bytes)')
     return old, failed
 
-  old, failed = look(live + [copy])
+  old, failed = look(live + ([copy] if up else []))
   ctx.metrics['old_while_home_down'] = len(old)
   ctx.metrics['refused_while_home_down'] = len(failed)
   done = sum(bool(ctx.call(live[0], 'chmod', path=p, mode=0o600).get('ok'))
              for kind, _, p in files if kind == 'grown+chmod')
   ctx.metrics['chmods_while_home_down'] = done
   _bring_back(ctx, home)
+  if not up:
+    ctx.check(ctx.cl.mount(ctx.hosts[copy], timeout=120) is True,
+              'the node with the copies has no mount although all are back')
   end = time.time() + 150
   while True:
     late, errs = look(range(n))
