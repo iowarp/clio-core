@@ -114,7 +114,7 @@ TEST_CASE("a holder counts as old until nothing is listed for it",
   l.Note(1, kTag, "a");
   l.Note(2, kTag, "k", true);
   REQUIRE(l.HasHolder(1));
-  REQUIRE(l.Holders() == std::set<u32>{1, 2});
+  REQUIRE((l.Holders() == std::set<u32>{1, 2}));
   auto work = l.Take([](u32 holder) { return holder == 1; });
   REQUIRE(work.size() == 1);
   REQUIRE(l.HasHolder(1));  // being copied
