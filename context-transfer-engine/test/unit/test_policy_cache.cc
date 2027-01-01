@@ -1014,6 +1014,77 @@ TEST_CASE("Write-back: a flush that fails is reported and done again",
   REQUIRE(Get(kPersistentPool, tag, "f0", 0, v.size()) == v);
 }
 
+TEST_CASE("Write-back: an outdated copy goes once it can be flushed",
+          "[cte][policy_cache][write_back][cache_drop]") {
+  auto *fx = Fixture();
+  const TagId tag = MakeTag("pc_wb_drop_retry");
+  const std::string part = Payload(4096, 'p');
+  const std::string other = Payload(4096, 's');
+  REQUIRE(Put(kBackPool, tag, "d0", 0, Payload(64 * 1024, 'o')) == 0);
+  REQUIRE(FlushCache(kBackPool) == 0);
+  REQUIRE(Put(kBackPool, tag, "d0", 0, part) == 0);  // unflushed
+  // What a stand-in changed arrives below the cache while nothing can be
+  // flushed.
+  REQUIRE(Put(kPersistentPool, tag, "d0", 32768, other) == 0);
+  { std::ofstream f(fx->p_.flush_fail); }
+  CLIO_IPC->NoteHandbackLanded();
+  REQUIRE(Get(kBackPool, tag, "d0", 0, 4096) == part);  // not lost
+  fs::remove(fx->p_.flush_fail);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  REQUIRE(Get(kBackPool, tag, "d0", 32768, 4096) == other);
+  REQUIRE(Get(kBackPool, tag, "d0", 0, 4096) == part);
+  DropTag(kBackPool, tag);
+}
+
+TEST_CASE("Write-back: no read returns what a cache drop was for",
+          "[cte][policy_cache][write_back][cache_drop]") {
+  Fixture();
+  const TagId tag = MakeTag("pc_wb_drop_busy");
+  constexpr int kBlobs = 8, kRounds = 150, kReaders = 3;
+  auto name = [](int b) { return "b" + std::to_string(b); };
+  auto seed = [](int round) { return static_cast<char>(round % 64); };
+  for (int b = 0; b < kBlobs; ++b) {
+    REQUIRE(Put(kBackPool, tag, name(b), 0, Payload(65536, seed(0))) == 0);
+  }
+  REQUIRE(FlushCache(kBackPool) == 0);
+  std::atomic<bool> stop{false};
+  std::atomic<int> bad{0};
+  // Keeps the first page of every blob unflushed all the time.
+  std::vector<std::string> last(kBlobs);
+  std::thread writer([&] {
+    for (int k = 0; !stop.load(); ++k) {
+      const std::string v = Payload(4096, static_cast<char>(k % 50));
+      if (Put(kBackPool, tag, name(k % kBlobs), 0, v) != 0) ++bad;
+      last[k % kBlobs] = v;
+    }
+  });
+  for (int r = 1; r <= kRounds; ++r) {
+    const std::string v = Payload(4096, seed(r));
+    for (int b = 0; b < kBlobs; ++b) {
+      if (Put(kPersistentPool, tag, name(b), 32768, v) != 0) ++bad;
+    }
+    CLIO_IPC->NoteHandbackLanded();
+    std::vector<std::thread> readers;
+    for (int t = 0; t < kReaders; ++t) {
+      readers.emplace_back([&, t] {
+        for (int b = 0; b < kBlobs; ++b) {
+          if (Get(kBackPool, tag, name((b + t) % kBlobs), 32768, 4096) != v) {
+            ++bad;
+          }
+        }
+      });
+    }
+    for (auto &t : readers) t.join();
+  }
+  stop = true;
+  writer.join();
+  REQUIRE(bad.load() == 0);
+  for (int b = 0; b < kBlobs; ++b) {
+    REQUIRE(Get(kBackPool, tag, name(b), 0, 4096) == last[b]);
+  }
+  DropTag(kBackPool, tag);
+}
+
 /**
  * Put a blob under a new tag of the persistent core and fsync that tag.
  * @param tag_name name of the tag
