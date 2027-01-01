@@ -237,6 +237,55 @@ TEST_CASE("inode_table_delta_apply", "[fs][inodetable]") {
   REQUIRE_FALSE(ApplyTableOps(&stale, got[1]));
 }
 
+TEST_CASE("inode_table_push_during_fetch", "[fs][inodetable]") {
+  // What a home pushes while a node fetches the block must not be lost: the
+  // home counts that node as up to date from then on (#1840).
+  InodeTableBlock fetched;
+  fetched.dir_ = 7;
+  fetched.version_ = 10;
+  InodeTableBlock home = fetched;
+  home.version_ = 12;
+  home.rows_["x0"] = InodeRow{100u, kFsTypeDir, "x0", kRowLive};
+  TableDelta snap;
+  snap.kind_ = TableDeltaKind::kSnapshot;
+  snap.dir_ = 7;
+  snap.base_version_ = snap.new_version_ = home.version_;
+  snap.snapshot_ = EncodeTableBlock(home, false);
+
+  InodeTableBlock b = fetched;
+  REQUIRE(ApplyEarlyDelta(&b, snap));
+  REQUIRE(b.version_ == 12);
+  REQUIRE(b.rows_.count("x0") == 1);
+
+  // One the fetched copy already covers changes nothing.
+  InodeTableBlock newer = fetched;
+  newer.version_ = 13;
+  REQUIRE(ApplyEarlyDelta(&newer, snap));
+  REQUIRE(newer.version_ == 13);
+  REQUIRE(newer.rows_.empty());
+
+  // A row change that fits is applied; after a gap, or for a block that is
+  // gone, the copy must be fetched again.
+  TableDelta ops;
+  ops.dir_ = 7;
+  ops.base_version_ = 10;
+  ops.new_version_ = 11;
+  ops.ops_.push_back({"y", true, InodeRow{101u, kFsTypeFile, "y", kRowLive}});
+  b = fetched;
+  REQUIRE(ApplyEarlyDelta(&b, ops));
+  REQUIRE(b.rows_.count("y") == 1);
+  ops.base_version_ = 11;
+  ops.new_version_ = 12;
+  b = fetched;
+  REQUIRE_FALSE(ApplyEarlyDelta(&b, ops));
+  TableDelta drop;
+  drop.kind_ = TableDeltaKind::kDrop;
+  drop.dir_ = 7;
+  REQUIRE_FALSE(ApplyEarlyDelta(&b, drop));
+  snap.snapshot_ = "x";
+  REQUIRE_FALSE(ApplyEarlyDelta(&b, snap));
+}
+
 namespace {
 
 /**

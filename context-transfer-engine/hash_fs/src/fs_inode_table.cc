@@ -748,6 +748,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
     int lrc = 0;
     CLIO_CO_AWAIT(ReadClaimedBlock(key, home, slot, lrc));
     InstallLoadedBlock(key, slot, lrc, &out);
+    if (lrc == 0 && out == nullptr) continue;  // outdated on arrival: again
     if (lrc == kFsRedirect && moved.AskAgain("directory", dir)) {
       // The home and this node disagree about membership: each node notices
       // a returned one by its own probe, seconds apart (#1683).
@@ -936,16 +937,19 @@ void Runtime::InstallLoadedBlock(const TableBlockKey &key,
   std::lock_guard<std::mutex> g(ns_mu_);
   loading_.erase(key);
   auto ev = early_.find(key);
-  if (lrc == 0) {
-    if (ev != early_.end()) {
-      // Pushes that arrived while the copy was in flight.
-      for (const TableDelta &x : ev->second) {
-        if (x.kind_ == TableDeltaKind::kOps &&
-            x.new_version_ > slot->blk_.version_) {
-          ApplyTableOps(&slot->blk_, x);
-        }
+  bool current = true;
+  if (lrc == 0 && ev != early_.end()) {
+    // Pushes that arrived while the copy was in flight.
+    for (const TableDelta &x : ev->second) {
+      if (!slot->home_) {
+        current = current && ApplyEarlyDelta(&slot->blk_, x);
+      } else if (x.kind_ == TableDeltaKind::kOps &&
+                 x.new_version_ > slot->blk_.version_) {
+        ApplyTableOps(&slot->blk_, x);
       }
     }
+  }
+  if (lrc == 0 && current) {
     slot->last_use_ms_ = SteadyMs();
     blocks_[key] = slot;
     *out = slot;
@@ -2355,6 +2359,11 @@ clio::run::TaskResume Runtime::RowMutation(clio::run::u32 op,
     }
   }
   CLIO_CO_AWAIT(RowMutationBody(op, req, resp));
+  if (create_open && resp.rc_ == EIO) {
+    HLOG(kWarning, "filesystem: naming new inode {} in directory {} block {} "
+         "fails (the block's home is container {})", req.id_, req.dir_id_,
+         req.block_, NaturalBlockOwner(req.dir_id_, req.block_));
+  }
   while (create_open && CreateHeld("named")) {
     CLIO_CO_AWAIT(clio::run::yield(50000.0));
   }

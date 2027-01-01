@@ -348,9 +348,15 @@ clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc,
     CLIO_CO_RETURN;
   }
   if (rc != 0) {
+    const int store_rc = rc;
     rc = clio::cte::core::PutRcIsNoSpace(static_cast<clio::run::u32>(rc))
              ? ENOSPC
              : EIO;
+    if (rc == EIO) {
+      HLOG(kWarning, "filesystem: storing the record of new inode {} fails "
+           "(rc {}, home {}, served by {})", packed, store_rc,
+           InodeHome(packed), InodeOwner(packed));
+    }
     CLIO_CO_RETURN;
   }
   if (InodeOwner(packed) == container_id_) {

@@ -668,6 +668,27 @@ inline bool ApplyTableOps(InodeTableBlock *b, const TableDelta &x) {
   return true;
 }
 
+/**
+ * Apply a change that arrived while the block was being fetched. The home
+ * counts it as taken, so it must not be lost: not a snapshot either, which is
+ * what a home sends first after it loaded the block again (#1840).
+ * @param b the fetched block
+ * @param x the change, of any kind
+ * @return false if `b` cannot be brought up to date with it (the block must
+ *         be fetched again)
+ */
+inline bool ApplyEarlyDelta(InodeTableBlock *b, const TableDelta &x) {
+  if (x.kind_ == TableDeltaKind::kDrop) return false;
+  if (x.new_version_ <= b->version_) return true;  // the fetch has it
+  if (x.kind_ == TableDeltaKind::kOps) return ApplyTableOps(b, x);
+  InodeTableBlock nb;
+  if (!DecodeTableBlock(x.snapshot_.data(), x.snapshot_.size(), &nb)) {
+    return false;
+  }
+  *b = std::move(nb);
+  return true;
+}
+
 /** Source of a block's queued changes: the home itself, a split or seal,
  *  or a remote requester that has to be pushed like any other holder. */
 GLOBAL_CROSS_CONST clio::run::u32 kBatchLocal = 0;

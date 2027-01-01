@@ -1960,10 +1960,11 @@ class Runtime : public clio::run::Container {
   /**
    * Publish a block LoadBlock just loaded (or failed to): clear the loading
    * mark, apply pushes that raced the fetch, and cache it on success.
+   * A fetched copy that those pushes outdate is not cached: fetch it again.
    * @param key the block
    * @param slot the loaded slot
    * @param lrc the load's result (the slot is cached only when 0)
-   * @param out set to slot on success
+   * @param out set to slot once it is cached; else unchanged
    */
   void InstallLoadedBlock(const TableBlockKey &key, std::shared_ptr<TableBlockSlot> slot,
                           int lrc, std::shared_ptr<TableBlockSlot> *out);

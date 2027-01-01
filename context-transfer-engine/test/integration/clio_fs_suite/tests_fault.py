@@ -2482,6 +2482,11 @@ def t_rejoined_home_tells_lease_holders(ctx):
     waited = time.time() - t1
     if waited > 3:
       late.append((k, round(waited, 1), len(todo)))
+      for d in sorted(todo):
+        seen = [f'x{k}' in ctx.ok(i, 'listdir', path=d) for i in range(n)]
+        ctx.note(f'round {k}, ended {time.time():.1f}: {d} (inode '
+                 f'{ctx.ok(h, "stat", path=d)["ino"]}): x{k} seen by node: '
+                 f'{seen}')
     k += 1
   ctx.metrics['rounds'] = k
   ctx.check(_await_log(ctx, ctx.hosts[h], 'rejoin notice', mark, 1),
