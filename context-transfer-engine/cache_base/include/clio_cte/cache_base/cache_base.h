@@ -404,6 +404,18 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
       clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task, std::string name,
       std::string key);
   /**
+   * Answer a filesystem's read-ahead hint (a GetBlob of one byte flagged
+   * kCtePrefetchHint): copy the whole blob into volatile now, whatever its
+   * size and however often it was missed. Many small reads of it are about to
+   * come; one read of storage then serves them all. Does nothing for a cached
+   * blob, with `fill: none`, or while volatile is full of dirty copies.
+   * @param tag the blob's tag
+   * @param name the blob's name
+   * @param key the blob's key
+   */
+  clio::run::TaskResume LoadAhead(clio::cte::core::TagId tag, std::string name,
+                                  std::string key);
+  /**
    * Serve a GetBlob holding the blob shared: from its copy, or through to
    * persistent (one reader then fills). Readers of one blob run together.
    * @param task the GetBlob

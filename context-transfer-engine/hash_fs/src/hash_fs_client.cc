@@ -1897,8 +1897,13 @@ clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
       if (others) break;
     }
   }
-  h.direct_io = others && clio::cte::fs::ProcessSpansNodes(pid);
-  if (h.direct_io) {
+  if (!others) return h;
+  const bool spans = clio::cte::fs::ProcessSpansNodes(pid);
+  // On one node as well: the kernel lets one write at a time into a file, and
+  // through the page cache an unaligned one is three requests (a read of the
+  // security attribute, then the data in two pieces), all with the file held.
+  h.direct_io = spans || clio::cte::fs::ProcessInParallelJob(pid);
+  if (spans) {
     std::lock_guard<std::mutex> g(fd_mu_);
     auto it = fds_.find(fd);
     if (it != fds_.end()) it->second.direct_writes = true;

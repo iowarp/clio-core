@@ -1104,6 +1104,42 @@ TEST_CASE("A blob read twice is filled into the volatile core",
   REQUIRE(Get(kVolatilePool, tag, "f1", 0, v.size()) == v);
 }
 
+TEST_CASE("A read-ahead hint copies a whole page in before it is read",
+          "[cte][policy_cache][fill]") {
+  Fixture();
+  const TagId tag = MakeTag("pc_ahead");
+  auto *ipc = CLIO_IPC;
+  ctp::ipc::FullPtr<char> byte = ipc->AllocateBuffer(1);
+  REQUIRE(!byte.IsNull());
+  clio::cte::core::Client client(kBackPool);
+  auto hint = [&](const char *name) {
+    auto g = client.AsyncGetBlob(tag, name, 0, 1,
+                                 clio::cte::core::kCtePrefetchHint,
+                                 ctp::ipc::ShmPtr<>(byte.shm_),
+                                 clio::run::PoolQuery::Local());
+    g.Wait();
+    return g->GetReturnCode();
+  };
+  // A page is larger than what a read miss fills (64 KiB).
+  const std::string v = Payload(kMiB, 'p');
+  REQUIRE(Put(kPersistentPool, tag, "0", 0, v) == 0);  // behind the cache
+  REQUIRE(SizeOn(kVolatilePool, tag, "0") == -1);
+  REQUIRE(hint("0") == 0);
+  REQUIRE(Get(kVolatilePool, tag, "0", 0, v.size()) == v);
+  REQUIRE(Get(kBackPool, tag, "0", 5000, 47008) == v.substr(5000, 47008));
+  // A hint for a page with unflushed bytes leaves them alone.
+  const std::string w = Payload(5000, 'w');
+  REQUIRE(Put(kBackPool, tag, "0", 7000, w) == 0);
+  REQUIRE(hint("0") == 0);
+  REQUIRE(Get(kBackPool, tag, "0", 7000, w.size()) == w);
+  REQUIRE(FlushCache(kBackPool) == 0);
+  REQUIRE(Get(kPersistentPool, tag, "0", 7000, w.size()) == w);
+  REQUIRE(hint("none") == 0);  // a hole
+  REQUIRE(SizeOn(kVolatilePool, tag, "none") == -1);
+  ipc->FreeBuffer(byte);
+  DropTag(kBackPool, tag);
+}
+
 TEST_CASE("Write-back: eviction under a small volatile core loses nothing",
           "[cte][policy_cache][evict]") {
   Fixture();
