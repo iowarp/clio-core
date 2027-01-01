@@ -145,8 +145,9 @@ most of the wait.</p>
 <p>The <code>read_ahead_pages</code> compose key (default 32, 0 turns it off)
 is how many 1 MiB pages are loaded ahead of many small reads that move through
 one file together, as the ranks of an ior-hard read do. The pages go into the
-shared-memory write-through cache below the module, so the key does nothing
-useful without that cache in the chain.</p>
+cache below the module: the shared-memory write-through cache, or else the
+volatile core of the write-back cache. The key does nothing useful without
+either in the chain.</p>
 
 <h2 id="cte">How it uses the CTE</h2>
 <p>Every call is synchronous and <code>PoolQuery::Local()</code> on the
