@@ -4835,6 +4835,69 @@ def t_synced_size_copy_was_down(ctx):
   _report_sizes(ctx, files, wrong)
 
 
+@test('stale_copy_stands_in', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_stale_copy_stands_in(ctx):
+  """The node with the copies of some files is down while the files are
+  overwritten and grown, with fsync. Then their home dies too, and the node
+  with the copies comes back alone. It may refuse, but not show the state it
+  has, nor build on it: once the home is back every node reads all synced
+  changes, also of files that got another mode meanwhile (#1691)."""
+  n = len(ctx.hosts)
+  home, copy = n - 2, n - 1
+  live = [i for i in range(n) if i not in (home, copy)]
+  homed = _files_homed_on(ctx, home, want=9)
+  files = [(('grown', 'grown+chmod', 'rewritten')[x % 3], k, p)
+           for x, (k, p) in enumerate(homed)]
+  _down_and_dead(ctx, copy)
+  final = {}
+  for kind, k, p in files:
+    if kind == 'rewritten':
+      final[p] = (_SZ_STEP, k + 1000)
+      ctx.ok(live[0], 'write_file', path=p, size=_SZ_STEP, seed=k + 1000,
+             fsync=True)
+    else:
+      final[p] = (_SZ_STEPS * _SZ_STEP, k)
+      ctx.ok(live[0], 'close', h=_grow_synced(ctx, live[0], p, k))
+  _down_and_dead(ctx, home)
+  _bring_back(ctx, copy)
+
+  def look(nodes):
+    """@return (old, failed) as lists of 'node kind path'"""
+    old, failed = [], []
+    for i in nodes:
+      for kind, k, p in files:
+        size, seed = final[p]
+        r = ctx.verdict(i, path=p, size=size, seed=seed)
+        what = f'node{i} {kind} {os.path.basename(os.path.dirname(p))}'
+        if not r.get('ok'):
+          failed.append(f'{what}: {r.get("err")}')
+        elif not r['ret']['ok']:
+          old.append(f'{what} ({r["ret"]["size"]} bytes)')
+    return old, failed
+
+  old, failed = look(live + [copy])
+  ctx.metrics['old_while_home_down'] = len(old)
+  ctx.metrics['refused_while_home_down'] = len(failed)
+  done = sum(bool(ctx.call(live[0], 'chmod', path=p, mode=0o600).get('ok'))
+             for kind, _, p in files if kind == 'grown+chmod')
+  ctx.metrics['chmods_while_home_down'] = done
+  _bring_back(ctx, home)
+  end = time.time() + 150
+  while True:
+    late, errs = look(range(n))
+    if not late and not errs:
+      break
+    if time.time() > end:
+      break
+    time.sleep(5)
+  ctx.check(not late and not errs, f'all nodes back: {len(late)} old: '
+            f'{late[:4]}, {len(errs)} failed: {errs[:3]}; while the home was '
+            f'down {len(old)} old: {old[:4]}')
+  ctx.check(not old, f'{len(old)} old answers while the home was down: '
+                     f'{old[:4]}')
+
+
 @test('rebooted_home_has_current_sizes', 'fault', min_nodes=3,
       redeploy_after=True, timeout=1200, needs_replication=True)
 def t_rebooted_home_has_current_sizes(ctx):
