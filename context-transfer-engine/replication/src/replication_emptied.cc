@@ -218,9 +218,9 @@ clio::run::TaskResume Runtime::StepStoreIds() {
       p.asked_epoch_ = epoch;
       p.sent_ = true;
     }
-    if (all_asked || std::chrono::steady_clock::now() >= ask_until_) {
-      store_asked_.store(true, std::memory_order_release);
-    }
+    // However long it takes: until then a blob that is missing here may have
+    // been made while another disk was in use.
+    if (all_asked) store_asked_.store(true, std::memory_order_release);
     if (emptied_.load() == Emptied::kUndecided) {
       if (silent.empty()) {
         clio::run::u32 rc = 0;
@@ -409,7 +409,9 @@ clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
       config_.remote_copies_ > 0) {
     CLIO_CO_AWAIT(AwaitStoreAsked(tag, name));
   }
-  if (!StoreInDoubt() || !owner) {
+  // Also if the others have not answered in time: an old disk put back looks
+  // like the right one until they do.
+  if (!StoreUnsure() || !owner) {
     CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(tag, name, healed));
     CLIO_CO_RETURN;
   }
@@ -445,10 +447,13 @@ clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
       down += (down.empty() ? "" : ", ") + NodeText(c) +
               (ContainerAlive(c) ? ": up, no usable answer" : ": down");
     }
-    HLOG(kError, "replication: this node lost its store and can't tell "
+    HLOG(kError, "replication: this node {} and can't tell "
          "whether {}.{}/{} exists: its copies are elsewhere ({}). Such "
          "blobs fail until those nodes answer. Start what is down, or replace "
-         "a node that is gone for good", tag.major_, tag.minor_, name, down);
+         "a node that is gone for good",
+         StoreInDoubt() ? "lost its store"
+                        : "does not know yet whether it has its latest store",
+         tag.major_, tag.minor_, name, down);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
