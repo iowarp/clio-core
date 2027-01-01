@@ -425,14 +425,22 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /** Delete a blob from volatile whether or not it is recorded here. */
   clio::run::TaskResume DropVolatile(TagId tag, std::string name);
   /**
-   * After a rejoin notice (a peer held this node dead), drop every CLEAN
-   * volatile copy kept here: while this node was cut off, failover routed
-   * writes for the blobs it owns to a stand-in's cache, so its own clean
-   * copies may be older than the stored blob. They refill from persistent
-   * on use. Dirty copies stay (they hold this owner's unflushed writes).
-   * Runs once per notice; concurrent callers wait for it.
+   * After a rejoin notice (a peer held this node dead) or a hand-back, drop
+   * the volatile copies kept here: while this node was cut off, failover
+   * routed writes for the blobs it owns to a stand-in, so its own copies may
+   * be older than the stored blob. They refill from persistent on use. Copies
+   * with unflushed writes are flushed first. Returns once everything that was
+   * here at the last notice is gone, whoever drops it, so a caller reads
+   * nothing from before the notice. A copy that cannot be flushed holds the
+   * only bytes: it stays, and is tried again a second later (#1804).
    */
   clio::run::TaskResume DropCleanIfHeldDead();
+  /** One pass of it. all: every copy, else those a pass could not flush. */
+  clio::run::TaskResume DropOutdated(bool all);
+  /** @return the keys DropOutdated has to look at */
+  std::vector<std::string> OutdatedKeys(bool all);
+  /** @return whether copies that could not be flushed are to be tried again */
+  bool DropRetryDue() const;
   /**
    * Drop the clean copies this container keeps of blobs it no longer owns
    * (#1435): a failover stand-in's copies once the owner is back. Dirty
@@ -965,8 +973,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   clio::cte::core::Client flush_client_;  ///< where flushed ranges land
   std::mutex mu_;                         ///< guards entries_ / busy_
   std::unordered_map<std::string, Entry> entries_;
-  /** CLIO_IPC->HeldDeadSeq() last acted on (DropCleanIfHeldDead). */
-  std::atomic<clio::run::u64> seen_held_dead_{0};
+  /** CLIO_IPC->CacheDropSeq() up to which outdated copies are gone. */
+  std::atomic<clio::run::u64> dropped_seq_{0};
+  /** When to look at drop_failed_ again (NowNs; 0: it is empty). */
+  std::atomic<clio::run::u64> drop_retry_ns_{0};
+  /** Outdated copies whose flush failed. Guarded by mu_. */
+  std::vector<std::string> drop_failed_;
   /** A DropCleanIfHeldDead pass is running. */
   std::atomic<bool> rejoin_dropping_{false};
   /** A DropOrphans pass is running. */
