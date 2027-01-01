@@ -554,6 +554,7 @@ class Cluster:
       local_replicas = int(os.environ.get('CLIO_NUM_REPLICAS',
                                           '1' if only_local else '0'))
       period_ms = self.replicate_period_ms or (50 if only_local else 0)
+      logs = os.environ.get('CLIO_SUITE_HANDOFF_LOG', '')
       chain = ('  - mod_name: clio_cte_replication\n'
                '    pool_name: clio_cte_replication\n'
                '    pool_query: local\n'
@@ -564,9 +565,9 @@ class Cluster:
                '    cache_score: 1.0\n'
                '    replica_score: 0.2\n'
                f'    remote_copies: {0 if only_local else REMOTE_COPIES}\n'
-               # CLIO_SUITE_NO_HANDOFF_LOG=1: the module's default, no lists
-               + ('' if os.environ.get('CLIO_SUITE_NO_HANDOFF_LOG') == '1' else
-                  f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n'))
+               # Without it the module's default applies (handoff_log()).
+               # CLIO_SUITE_HANDOFF_LOG=none measures what the lists cost.
+               + (f'    handoff_log_path: "{logs}"\n' if logs else ''))
       fs_next = '561.0'
     targets = (f'    targets:\n'
                f'      neighborhood: {self.neighborhood}\n'
@@ -717,6 +718,11 @@ compose:
     d = os.path.join(self.run_dir, 'logs')
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, f'{host}.{what}.log')
+
+  def handoff_log(self):
+    """Base path of the replication module's lists (its default), without
+    the container's suffix."""
+    return f'{self.local_root}/data/cte_metadata_log.handoff_561.0'
 
   def wipe(self, host):
     """Remove all node-local state (storage, WAL, memfd links)."""

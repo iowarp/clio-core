@@ -53,6 +53,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // in (#1130), not only with remote copies: with replication_factor 1 the
   // stand-in holds the only copy of what was written during an outage.
   if (NumContainers() > 1) {
+    CLIO_CO_AWAIT(DefaultLogPath());
     OpenHandoffLog();
     OpenOwnerLog();
     clio::run::u32 store_rc = 0;
@@ -63,6 +64,11 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     }
     if (handoff_log_.Newer() || owner_log_.Newer() || missed_.Newer()) {
       fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
+      CLIO_CO_RETURN;
+    }
+    CLIO_CO_AWAIT(OpenMarks(&store_rc));
+    if (store_rc != 0) {
+      fields->return_code_ = store_rc;
       CLIO_CO_RETURN;
     }
     SyncListsWithCommits();
@@ -152,6 +158,11 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
     task->results_[container_id_] = std::to_string(config_.replicate_period_ms_);
   } else if (task->query_ == "copy_lists") {
     task->results_[container_id_] = CopyLists();
+  } else if (task->query_.rfind(kGiveUpQuery, 0) == 0) {
+    std::string answer;
+    CLIO_CO_AWAIT(AcceptMissing(
+        task->query_.substr(std::string(kGiveUpQuery).size()), &answer));
+    task->results_[container_id_] = answer;
   }
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -788,12 +799,19 @@ clio::run::TaskResume Runtime::GetBlob(
   }
   if (OwedRound() && OwnerOf(task->tag_id_, task->blob_name_.str()) ==
                          container_id_) {
-    bool lost = false;
+    clio::run::u32 lost = 0;
     CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
-                            nullptr,
-                            &lost));
-    if (lost) {
-      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+                            nullptr, &lost));
+    if (lost != 0) {
+      task->SetReturnCode(lost);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (OwedRound() || old_copies_.load(std::memory_order_acquire) != 0) {
+    bool ok = true;
+    CLIO_CO_AWAIT(AwaitMayServe(task->tag_id_, task->blob_name_.str(), &ok));
+    if (!ok) {
+      task->SetReturnCode(clio::cte::core::kDataAwayRc);
       CLIO_CO_RETURN;
     }
   }
@@ -1254,12 +1272,19 @@ clio::run::TaskResume Runtime::GetBlobSize(
   }
   if (OwedRound() && OwnerOf(task->tag_id_, task->blob_name_.str()) ==
                          container_id_) {
-    bool lost = false;
+    clio::run::u32 lost = 0;
     CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
-                            nullptr,
-                            &lost));
-    if (lost) {
-      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+                            nullptr, &lost));
+    if (lost != 0) {
+      task->SetReturnCode(lost);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (OwedRound() || old_copies_.load(std::memory_order_acquire) != 0) {
+    bool ok = true;
+    CLIO_CO_AWAIT(AwaitMayServe(task->tag_id_, task->blob_name_.str(), &ok));
+    if (!ok) {
+      task->SetReturnCode(clio::cte::core::kDataAwayRc);
       CLIO_CO_RETURN;
     }
   }

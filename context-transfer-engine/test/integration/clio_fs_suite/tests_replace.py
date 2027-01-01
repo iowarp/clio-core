@@ -15,6 +15,7 @@ import cluster
 from cluster import sh
 from placement import blob_hash, tag_of_ino
 from suite import redeploy, test
+from tests_fault import _refuse_start
 from tests_replcache import _start_node, _stop_node
 
 # Files with attributes of which one is removed, shortened or replaced, or
@@ -275,12 +276,14 @@ def t_store_lost_list_kept(ctx):
   ctx.check(lists.get('missed', 0) >= 5, f'the list lacks changes: {lists}')
   _stop_node(ctx, 1)
   keep = f'{cl.local_root}/kept_missed'
-  log = f'{cl.local_root}/data/cte_handoff_log.1.missed'
+  log = f'{cl.handoff_log()}.1.missed'
   ctx.check(sh(h, f'cp {log} {keep}', timeout=30)[0] == 0, 'no list to keep')
   cl.wipe(h)
   ctx.check(sh(h, f'mv {keep} {log}', timeout=30)[0] == 0, 'list not restored')
-  _start_node(ctx, 2)
+  # Its copies are old, and it knows: no mount there before node 1 is back.
+  _refuse_start(ctx, 2, mount=False)
   _start_node(ctx, 1)
+  ctx.check(cl.mount(ctx.hosts[2], timeout=300) is True, 'node2: no mount')
   time.sleep(20)  # many sweeps
   for b in blobs[:5]:
     ctx.check(_copy_size(ctx, tag, b) == 9000, f'the copy of {b} is gone')
@@ -330,7 +333,7 @@ def t_missed_list_power_loss(ctx):
 def _lose_power_after_commit(ctx):
   """The rest of t_missed_list_power_loss, on the volume with a small log."""
   cl, h, d = ctx.cl, ctx.hosts[1], f'{ctx.cl.local_root}/data'
-  lists = [f'{d}/cte_handoff_log.1{e}' for e in ('', '.owner', '.missed')]
+  lists = [f'{ctx.cl.handoff_log()}.1{e}' for e in ('', '.owner', '.missed')]
   before = {}
 
   def stat(path):

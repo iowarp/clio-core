@@ -53,6 +53,7 @@ using PoolLogEntry = clio::run::PoolManager::PoolLogEntry;
 /** Print usage for `clio_run pool`. */
 void PrintPoolUsage() {
   HIPRINT("Usage: clio-run pool <start|stop|rm> <pool> [--force]");
+  HIPRINT("       clio-run pool give-up <pool> <node>");
   HIPRINT("  Manage one pool of the running runtime; the runtime keeps running.");
   HIPRINT("  start  Re-create a stopped pool from the node pool log.");
   HIPRINT("  stop   Flush the pool's buffered data, then stop it; it stays");
@@ -60,6 +61,10 @@ void PrintPoolUsage() {
   HIPRINT("  rm     Stop the pool if it is running, then delete its data and");
   HIPRINT("         forget it. A stopped pool is re-created first so its data");
   HIPRINT("         can be deleted.");
+  HIPRINT("  give-up  Replication pool, on a node that refuses its data because");
+  HIPRINT("         changes to it may be on <node> (see its log): stop waiting.");
+  HIPRINT("         What only <node> has is lost to readers. Run it only if");
+  HIPRINT("         that node will not come back.");
   HIPRINT("  --force  stop/rm: skip the flush (buffered data is discarded).");
   HIPRINT("  <pool> is a pool name or a pool id (major.minor).");
 }
@@ -316,6 +321,37 @@ int PoolRemove(clio::run::admin::Client *admin, const std::string &ref,
   return 0;
 }
 
+/**
+ * `pool give-up <pool> <node>`: tell this node's replication pool to serve its
+ * own copies without what `node` changed while this node was away.
+ * @param admin initialized admin client
+ * @param ref pool name or id text
+ * @param node the node's id, as in the pool's log
+ * @return 0 on success, 1 on failure
+ */
+int PoolGiveUp(clio::run::admin::Client *admin, const std::string &ref,
+               const std::string &node) {
+  clio::run::PoolId pool_id;
+  std::string name;
+  if (!LookupRunning(admin, ref, &pool_id, &name)) {
+    HLOG(kError, "give-up: no running pool '{}'", ref);
+    return 1;
+  }
+  auto *ipc = CLIO_IPC;
+  auto task = ipc->Send(ipc->NewTask<clio::run::admin::MonitorTask>(
+      clio::run::CreateTaskId(), pool_id, clio::run::PoolQuery::Local(),
+      "give_up_changes " + node));
+  task.Wait();
+  std::string answer = "it is not a replication pool";
+  for (const auto &r : task->results_) answer = r.second;
+  if (task->GetReturnCode() != 0 || answer != "ok") {
+    HLOG(kError, "give-up: pool {}: {}", name, answer);
+    return 1;
+  }
+  HLOG(kSuccess, "Pool {} no longer waits for node {}", name, node);
+  return 0;
+}
+
 }  // namespace
 
 int Pool(int argc, char **argv) {
@@ -328,12 +364,17 @@ int Pool(int argc, char **argv) {
     PrintPoolUsage();
     return 0;
   }
-  if (sub != "start" && sub != "stop" && sub != "rm") {
+  if (sub != "start" && sub != "stop" && sub != "rm" && sub != "give-up") {
     HLOG(kError, "pool: unknown subcommand '{}'", sub);
     PrintPoolUsage();
     return 1;
   }
-  const PoolArgs args = ParsePoolArgs(argc - 1, argv + 1);
+  const bool give_up = sub == "give-up";
+  if (give_up && argc != 3) {
+    PrintPoolUsage();
+    return 1;
+  }
+  const PoolArgs args = ParsePoolArgs(give_up ? 1 : argc - 1, argv + 1);
   if (args.pool.empty()) {
     PrintPoolUsage();
     return 1;
@@ -350,6 +391,7 @@ int Pool(int argc, char **argv) {
     HLOG(kError, "Failed to get admin client");
     return 1;
   }
+  if (give_up) return PoolGiveUp(admin, args.pool, argv[2]);
   if (sub == "start") return PoolStart(admin, args.pool);
   if (sub == "stop") return PoolStop(admin, args.pool, args.force);
   return PoolRemove(admin, args.pool, args.force);

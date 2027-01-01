@@ -40,6 +40,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -150,6 +151,10 @@ class MissedList {
    * @return false when it can't: a change must not be called durable
    */
   bool Sync();
+  /** @return whether `holder` has an entry, unknown and taken ones included */
+  bool HasHolder(clio::run::u32 holder) const;
+  /** @return every container HasHolder() is true for */
+  std::set<clio::run::u32> Holders() const;
   /** @return the number of entries, unknown and taken ones included */
   size_t Size() const;
 

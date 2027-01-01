@@ -42,6 +42,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <random>
 #include <string>
 
@@ -118,6 +119,16 @@ clio::run::TaskResume Runtime::OpenMissedLog(clio::run::u32 *rc) {
   if (!lists) CLIO_CO_RETURN;
   const std::string path = config_.handoff_log_path_ + "." +
                            std::to_string(container_id_) + ".missed";
+  std::error_code ec;
+  if (is_restart_ && config_.remote_copies_ > 0 &&
+      emptied_.load() == Emptied::kNo &&
+      !std::filesystem::exists(path, ec)) {
+    // The same assumption a node without the list makes at every start.
+    HLOG(kWarning, "replication: {} does not exist although this node has "
+         "data, so copies on other nodes may be outdated from any earlier "
+         "outage followed by a restart, and this node can't tell which "
+         "(#1805)", path);
+  }
   if (!missed_.Open(path, is_restart_, store)) {
     HLOG(kError, "replication: cannot use {}; after a restart of this node "
          "deleted data may come back from a copy that missed the delete",

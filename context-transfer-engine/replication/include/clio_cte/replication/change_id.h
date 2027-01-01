@@ -62,6 +62,11 @@ struct ChangeId {
     return boot_ == o.boot_ && seq_ == o.seq_;
   }
   bool IsNull() const { return boot_ == 0; }
+  /** @param o another id of the same container  @return whether this one was
+   *  made first */
+  bool Before(const ChangeId &o) const {
+    return boot_ < o.boot_ || (boot_ == o.boot_ && seq_ < o.seq_);
+  }
   /** @return the container that made the change */
   clio::run::u32 Container() const {
     return static_cast<clio::run::u32>(boot_ >> 48);
