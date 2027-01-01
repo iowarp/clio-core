@@ -15,6 +15,7 @@ import cluster
 from cluster import sh
 from placement import blob_hash, tag_of_ino
 from suite import redeploy, test
+from tests_fault import _refuse_start
 from tests_replcache import _start_node, _stop_node
 
 # Files with attributes of which one is removed, shortened or replaced, or
@@ -279,8 +280,10 @@ def t_store_lost_list_kept(ctx):
   ctx.check(sh(h, f'cp {log} {keep}', timeout=30)[0] == 0, 'no list to keep')
   cl.wipe(h)
   ctx.check(sh(h, f'mv {keep} {log}', timeout=30)[0] == 0, 'list not restored')
-  _start_node(ctx, 2)
+  # Its copies are old, and it knows: no mount there before node 1 is back.
+  _refuse_start(ctx, 2, mount=False)
   _start_node(ctx, 1)
+  ctx.check(cl.mount(ctx.hosts[2], timeout=300) is True, 'node2: no mount')
   time.sleep(20)  # many sweeps
   for b in blobs[:5]:
     ctx.check(_copy_size(ctx, tag, b) == 9000, f'the copy of {b} is gone')
