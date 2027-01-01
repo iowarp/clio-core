@@ -1037,6 +1037,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   std::mutex marks_mu_;
   /** Marks this container left elsewhere. */
   std::shared_ptr<MarkState> placed_ = std::make_shared<MarkState>();
+  /** The same for marks that say a node's copies are old, by that node. */
+  std::shared_ptr<MarkState> placed_copies_ = std::make_shared<MarkState>();
   std::atomic<bool> marks_dirty_{true};  ///< some may not be needed any more
   clio::run::u64 kept_epoch_ = 0;        ///< only the sweep uses it
   std::atomic<clio::run::u64> no_mark_logged_ms_{0};
@@ -1071,13 +1073,50 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param owner the dead owner
    * @param hold keeps the mark until the change is in the hand-back list
    * @param ok false if no node could note it, and that is required
+   * @param copies the change is to an own blob instead, and `owner` holds a
+   *        copy that missed it (MarkMissedCopies)
    */
   clio::run::TaskResume EnsureMark(clio::run::u32 owner, MarkHold *hold,
-                                   bool *ok);
-  /** Send a mark operation about this container's changes. */
+                                   bool *ok, bool copies = false);
+  /** Log that no other node could note a change (see EnsureMark). */
+  void LogNoMark(clio::run::u32 owner, bool ok, bool copies);
+  /** Send a mark operation about this container's changes.
+   *  @param copies it is about old copies */
   clio::run::Future<StandInMarkTask> SendMark(
       StandInMarkTask::Op op, clio::run::u32 to, const ChangeId &token,
-      const std::set<clio::run::u32> &owners);
+      const std::set<clio::run::u32> &owners, bool copies);
+  /** @return the containers that marks of this one are needed about: owners
+   *  it has changes for, or holders of copies that missed changes */
+  std::set<clio::run::u32> MarkedBy(bool copies) {
+    return copies ? missed_.Holders() : OwnersOwed();
+  }
+  /** Tell the other nodes which marks of this container still count.
+   *  @param copies which kind  @param all set to false if one missed it */
+  clio::run::TaskResume KeepMarks(bool copies, bool *all);
+
+  // ---- Copies that missed changes (#1691, replication_old_copies.cc) ----
+  /** Owners whose blobs are old here, as far as known. */
+  std::atomic<size_t> old_copies_{0};
+  std::atomic<clio::run::u64> old_copies_logged_ms_{0};
+  /**
+   * After a change of an own blob or tag xattr, before it is confirmed: a
+   * node whose copy missed it must find a mark that says so when it returns,
+   * even if this node is down then.
+   * @param task the change; fails if no node can keep a needed mark
+   */
+  clio::run::TaskResume MarkMissedCopies(
+      clio::run::shared_ptr<clio::run::Task> task);
+  /** Take over what a peer's answer says about this node's copies. */
+  void AdoptOldCopies(const OwedList &list);
+  /** Recount old_copies_ (marks_mu_ held). */
+  void CountOldCopiesLocked();
+  /** @return whether the copies of `owner`'s blobs here may be old */
+  bool OldCopiesOf(clio::run::u32 owner);
+  /** @return whether an operation must be refused: the owner is down, and
+   *  what this node has of its blobs may be old */
+  bool RefuseOldCopy(clio::run::u32 owner);
+  /** RefuseOldCopy for any owner this node may be standing in for. */
+  bool RefuseAnyOldCopy();
   /** Leave the marks of all changes held here on `peer`, which asks. */
   clio::run::TaskResume MarkOn(clio::run::u32 peer, bool *ok);
   /** Sweep: renew marks when nodes went or came, withdraw what is settled,

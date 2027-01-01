@@ -65,11 +65,16 @@ struct OwedList {
   /** The sender holds the owner dead now, so it may still take changes. */
   bool holds_dead_ = false;
   /** A note on this node's disk: `holder_` changed blobs while the owner was
-   *  away, and the owner has not taken all of them over yet (#1801). */
+   *  away, and the owner has not taken all of them over yet (#1801). Or, with
+   *  kOldCopies for a store: `holder_` changed its own blobs, and the copies
+   *  of them on the node the mark is about missed that (#1691). */
   struct Mark {
+    static constexpr clio::run::u64 kOldCopies = 0;  ///< never a store's id
     clio::run::u32 holder_ = 0;
     clio::run::u64 store_ = 0;  ///< store the holder keeps the changes in
     ChangeId token_;            ///< which mark it is: a later one stays
+    /** @return whether it is about copies, not about changes to hand back */
+    bool OldCopies() const { return store_ == kOldCopies; }
   };
   std::vector<Mark> marks_;
   clio::run::u64 store_ = 0;  ///< the sender's own store
@@ -183,6 +188,7 @@ class OwedBlobs {
       }
       vouched = vouched && p.second.list_.vouches_;
       for (const OwedList::Mark &m : p.second.list_.marks_) {
+        if (m.OldCopies()) continue;  // not about the owner's own blobs
         named.insert(m.holder_);
         auto h = peers_.find(m.holder_);
         if (h != peers_.end() && h->second.answered_ &&

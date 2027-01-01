@@ -180,6 +180,7 @@ clio::run::TaskResume Runtime::TagXattrNewTag(
     if (task->GetReturnCode() == 0) {
       missed_.Settle(tag, key, true);
       for (const clio::run::u32 c : missed) missed_.Note(c, tag, key, true);
+      CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
       CLIO_CO_RETURN;
     }
   } else {
@@ -208,6 +209,12 @@ clio::run::TaskResume Runtime::TagXattr(
       task->SetReturnCode(clio::cte::core::kDataAwayRc);
       CLIO_CO_RETURN;
     }
+  }
+  // Whose tag it is, is not known here either, only that it is another's.
+  if ((task->flags_ & clio::cte::core::kTagXattrStandIn) != 0 &&
+      RefuseAnyOldCopy()) {
+    task->SetReturnCode(clio::cte::core::kDataAwayRc);
+    CLIO_CO_RETURN;
   }
   const bool copied = op == clio::cte::core::kTagXattrSet ||
                       op == clio::cte::core::kTagXattrDel;
@@ -255,6 +262,7 @@ clio::run::TaskResume Runtime::TagXattr(
       if (!clio::cte::core::IsNodeLostRc(crc)) task->SetReturnCode(crc);
     }
   }
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -371,6 +379,7 @@ clio::run::TaskResume Runtime::CatchUpHolder(const MissedList::Work &work) {
     if (stored) done += static_cast<clio::run::u32>(good.size());
   }
   NoteRemirrorPass(holder, done, total);
+  marks_dirty_.store(true);  // its copies may all be current now
   HLOG(kInfo, "replication: re-copied {} of {} blob(s) and tag xattr(s) to "
        "container {} that missed them while down", done, total, holder);
   if (kept != 0) {
@@ -800,6 +809,7 @@ clio::run::TaskResume Runtime::PutBlob(
                               config_.replica_score_, mirror_flags));
     mirror_flags = 0;  // the first range replaces, the others add to it
   }
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -952,6 +962,8 @@ clio::run::TaskResume Runtime::FinishBatch(
                               config_.replica_score_,
                               desc.flags_ & clio::cte::core::kCtePutReplace));
   }
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
+  if (task->GetReturnCode() != 0) task->first_rc_ = task->GetReturnCode();
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1030,6 +1042,7 @@ clio::run::TaskResume Runtime::DelBlob(
     CLIO_CO_RETURN;
   }
   CLIO_CO_AWAIT(MirrorDelete(tag, name, container_id_));
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1148,6 +1161,7 @@ clio::run::TaskResume Runtime::TruncateBlob(
       NoteRemirror(c, tag, name);
     }
   }
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

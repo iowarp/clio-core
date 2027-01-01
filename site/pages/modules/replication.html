@@ -138,6 +138,9 @@ owner returns.</p>
   <dd>Default <code>true</code>, effective with three or more nodes: a node
   changes blobs of one that is down only once a third node has noted that on
   its disk. Without a third node such changes fail with "Host is down".
+  The same goes for a change of its own blobs that the node with their copies
+  misses. If that node returns while the changed one is down, it refuses those
+  blobs rather than serve its older copies.
   <code>false</code> lets them go on, and a node that was down then refuses
   its data until every other node has answered.</dd>
 </dl>

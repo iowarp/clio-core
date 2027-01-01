@@ -151,6 +151,7 @@ clio::run::TaskResume Runtime::OpenMarks(clio::run::u32 *rc) {
       while (in >> m.holder_ >> m.store_ >> m.token_.boot_ >> m.token_.seq_) {
         marks_[o][{m.holder_, m.store_}] = m;
       }
+      CountOldCopiesLocked();
     }
     if (*rc == 0) CLIO_CO_AWAIT(ReadNote(kVouchKey, &value, rc));
     if (*rc == 0 && !value.empty() && value == std::to_string(store_id_)) {
@@ -194,23 +195,25 @@ MarkHold::~MarkHold() {
 }
 
 clio::run::TaskResume Runtime::EnsureMark(clio::run::u32 owner,
-                                          MarkHold *hold, bool *ok) {
+                                          MarkHold *hold, bool *ok,
+                                          bool copies) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
   *ok = true;
+  const std::shared_ptr<MarkState> placed = copies ? placed_copies_ : placed_;
   auto *ipc = CLIO_CPU_IPC;
   clio::run::u64 epoch = 0;
   ChangeId token;
   for (;;) {
     {
-      std::lock_guard<std::mutex> g(placed_->mu_);
+      std::lock_guard<std::mutex> g(placed->mu_);
       // Read under the lock: a node that came or went needs a new mark.
       epoch = ipc->GetMembershipEpoch() + 1;
-      MarkState::Placed &p = placed_->placed_[owner];
+      MarkState::Placed &p = placed->placed_[owner];
       if (!p.busy_ && p.epoch_ == epoch) {
-        hold->Take(placed_, owner);
+        hold->Take(placed, owner);
         CLIO_CO_RETURN;
       }
       if (!p.busy_) {
@@ -223,8 +226,11 @@ clio::run::TaskResume Runtime::EnsureMark(clio::run::u32 owner,
   }
   std::vector<clio::run::Future<StandInMarkTask>> sent;
   for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
-    if (c == container_id_ || c == owner || !ContainerAlive(c)) continue;
-    sent.push_back(SendMark(StandInMarkTask::kSet, c, token, {owner}));
+    // A holder that is back keeps the mark about its copies itself, too.
+    if (c == container_id_ || (c == owner && !copies) || !ContainerAlive(c)) {
+      continue;
+    }
+    sent.push_back(SendMark(StandInMarkTask::kSet, c, token, {owner}, copies));
   }
   bool noted = false;
   for (auto &f : sent) {
@@ -233,35 +239,39 @@ clio::run::TaskResume Runtime::EnsureMark(clio::run::u32 owner,
   }
   *ok = noted || !MarksNeeded();
   {
-    std::lock_guard<std::mutex> g(placed_->mu_);
-    MarkState::Placed &p = placed_->placed_[owner];
+    std::lock_guard<std::mutex> g(placed->mu_);
+    MarkState::Placed &p = placed->placed_[owner];
     p.busy_ = false;
     p.epoch_ = *ok ? epoch : 0;
-    if (*ok) hold->Take(placed_, owner);
+    if (*ok) hold->Take(placed, owner);
   }
-  if (!noted && LogAwayNow(&no_mark_logged_ms_)) {
-    if (*ok) {
-      HLOG(kWarning, "replication: node {} is down, this one changes its "
-           "blobs, and no other node can note that. If node {} returns while "
-           "this one is down, it will refuse its data", owner, owner);
-    } else {
-      HLOG(kError, "replication: node {} is down, and no other node can note "
-           "that this one changes its blobs. Such changes fail until another "
-           "node is back (stand_in_needs_mark)", owner);
-    }
-  }
+  if (!noted && LogAwayNow(&no_mark_logged_ms_)) LogNoMark(owner, *ok, copies);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
+void Runtime::LogNoMark(clio::run::u32 owner, bool ok, bool copies) {
+  const char *what = copies ? "its copies miss changes made here"
+                            : "this one changes its blobs";
+  if (ok) {
+    HLOG(kWarning, "replication: node {} is down, {}, and no other node can "
+         "note that. If node {} returns while this one is down, it will "
+         "refuse its data", owner, what, owner);
+  } else {
+    HLOG(kError, "replication: node {} is down, {}, and no other node can "
+         "note that. Such changes fail until another node is back "
+         "(stand_in_needs_mark)", owner, what);
+  }
+}
+
 clio::run::Future<StandInMarkTask> Runtime::SendMark(
     StandInMarkTask::Op op, clio::run::u32 to, const ChangeId &token,
-    const std::set<clio::run::u32> &owners) {
+    const std::set<clio::run::u32> &owners, bool copies) {
   auto *ipc = CLIO_CPU_IPC;
   return ipc->Send(ipc->NewTask<StandInMarkTask>(
       clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::DirectId(to),
-      op, container_id_, MarkStore(), token.boot_, token.seq_,
-      EncodeOwners(owners)));
+      op, container_id_, copies ? OwedList::Mark::kOldCopies : MarkStore(),
+      token.boot_, token.seq_, EncodeOwners(owners)));
 }
 
 clio::run::u64 Runtime::MarkStore() {
@@ -286,13 +296,44 @@ std::set<clio::run::u32> Runtime::OwnersOwed() {
 clio::run::TaskResume Runtime::MarkOn(clio::run::u32 peer, bool *ok) {
   CLIO_TASK_BODY_BEGIN
   *ok = true;
-  std::set<clio::run::u32> owners = OwnersOwed();
-  owners.erase(peer);
-  if (owners.empty()) CLIO_CO_RETURN;
-  const ChangeId token = NextChangeId();
-  auto f = SendMark(StandInMarkTask::kSet, peer, token, owners);
-  CLIO_CO_AWAIT(f);
-  *ok = f->GetReturnCode() == 0;
+  for (const bool copies : {false, true}) {
+    std::set<clio::run::u32> about = MarkedBy(copies);
+    if (!copies) about.erase(peer);
+    if (about.empty()) continue;
+    const ChangeId token = NextChangeId();
+    auto f = SendMark(StandInMarkTask::kSet, peer, token, about, copies);
+    CLIO_CO_AWAIT(f);
+    *ok = *ok && f->GetReturnCode() == 0;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::KeepMarks(bool copies, bool *all) {
+  CLIO_TASK_BODY_BEGIN
+  const std::shared_ptr<MarkState> placed = copies ? placed_copies_ : placed_;
+  std::set<clio::run::u32> keep = MarkedBy(copies);
+  ChangeId token;
+  {
+    // A change noted since is held by its user or has a later mark.
+    std::lock_guard<std::mutex> g(placed->mu_);
+    token = NextChangeId();
+    for (auto it = placed->placed_.begin(); it != placed->placed_.end();) {
+      if (it->second.users_ != 0 || it->second.busy_) keep.insert(it->first);
+      it = keep.count(it->first) == 0 ? placed->placed_.erase(it)
+                                      : std::next(it);
+    }
+  }
+  for (clio::run::u32 o : MarkedBy(copies)) keep.insert(o);
+  std::vector<clio::run::Future<StandInMarkTask>> sent;
+  for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
+    if (c == container_id_ || !ContainerAlive(c)) continue;
+    sent.push_back(SendMark(StandInMarkTask::kKeep, c, token, keep, copies));
+  }
+  for (auto &f : sent) {
+    CLIO_CO_AWAIT(f);
+    *all = *all && f->GetReturnCode() == 0;
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -301,41 +342,20 @@ clio::run::TaskResume Runtime::StepMarks() {
   CLIO_TASK_BODY_BEGIN
   {
     auto *ipc = CLIO_CPU_IPC;
-    // Changes not handed back yet need their mark on the nodes that are up
-    // now: one that held it may be gone.
-    for (clio::run::u32 owner : OwnersOwed()) {
-      MarkHold hold;
-      bool ok = false;
-      CLIO_CO_AWAIT(EnsureMark(owner, &hold, &ok));
+    // Changes that are not settled yet need their mark on the nodes that are
+    // up now: one that held it may be gone.
+    for (const bool copies : {false, true}) {
+      for (clio::run::u32 about : MarkedBy(copies)) {
+        MarkHold hold;
+        bool ok = false;
+        CLIO_CO_AWAIT(EnsureMark(about, &hold, &ok, copies));
+      }
     }
     const clio::run::u64 epoch = ipc->GetMembershipEpoch() + 1;
     if (kept_epoch_ != epoch || marks_dirty_.exchange(false)) {
-      std::set<clio::run::u32> keep = OwnersOwed();
-      ChangeId token;
-      {
-        // A change noted since is held by its user or has a later mark.
-        std::lock_guard<std::mutex> g(placed_->mu_);
-        token = NextChangeId();
-        for (auto it = placed_->placed_.begin();
-             it != placed_->placed_.end();) {
-          if (it->second.users_ != 0 || it->second.busy_) {
-            keep.insert(it->first);
-          }
-          it = keep.count(it->first) == 0 ? placed_->placed_.erase(it)
-                                          : std::next(it);
-        }
-      }
-      for (clio::run::u32 o : OwnersOwed()) keep.insert(o);
-      std::vector<clio::run::Future<StandInMarkTask>> sent;
-      for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
-        if (c == container_id_ || !ContainerAlive(c)) continue;
-        sent.push_back(SendMark(StandInMarkTask::kKeep, c, token, keep));
-      }
       bool all = true;
-      for (auto &f : sent) {
-        CLIO_CO_AWAIT(f);
-        all = all && f->GetReturnCode() == 0;
-      }
+      CLIO_CO_AWAIT(KeepMarks(false, &all));
+      CLIO_CO_AWAIT(KeepMarks(true, &all));
       kept_epoch_ = epoch;
       if (!all) marks_dirty_.store(true);
     }
@@ -414,6 +434,7 @@ clio::run::TaskResume Runtime::StandInMark(
           marks_unwritten_.count(o) == 0) {
         continue;
       }
+      if (o == container_id_) CountOldCopiesLocked();
       marks_unwritten_.insert(o);
       for (const auto &m : marks_[o]) {
         out << m.second.holder_ << ' ' << m.second.store_ << ' '
@@ -442,6 +463,7 @@ clio::run::TaskResume Runtime::StandInMark(
 // ===========================================================================
 
 void Runtime::NoteAnswerLocked(clio::run::u32 peer, const OwedList &list) {
+  AdoptOldCopies(list);
   if (vouch_left_.erase(peer) != 0 && vouch_left_.empty()) {
     vouches_.store(true);
     notes_dirty_ = true;
@@ -455,7 +477,7 @@ void Runtime::SettleAcceptedLocked(clio::run::u32 peer, const OwedList &list) {
   // Everything it still had is handed back. What it lost was given up.
   notes_dirty_ = true;
   for (const OwedList::Mark &m : owed_->blobs_.NamedMarks()) {
-    if (m.holder_ == peer && m.store_ != list.store_) {
+    if (m.holder_ == peer && !m.OldCopies() && m.store_ != list.store_) {
       forget_.insert({m.holder_, m.store_});
     }
   }
@@ -566,15 +588,15 @@ clio::run::TaskResume Runtime::AwaitMayServe(TagId tag, std::string name,
                                              bool *ok) {
   CLIO_TASK_BODY_BEGIN
   *ok = true;
-  if (!OwedRound()) CLIO_CO_RETURN;
   const clio::run::u32 owner = OwnerOf(tag, name);
   // A live owner's copies change here on its behalf. And what this node
   // changed itself for a dead one, it has.
-  if (owner != container_id_ &&
-      (ContainerAlive(owner) || HoldsChangeFor(owner, tag, name))) {
-    CLIO_CO_RETURN;
+  if (OwedRound() &&
+      (owner == container_id_ ||
+       (!ContainerAlive(owner) && !HoldsChangeFor(owner, tag, name)))) {
+    CLIO_CO_AWAIT(AwaitKnown(ok));
   }
-  CLIO_CO_AWAIT(AwaitKnown(ok));
+  if (*ok && RefuseOldCopy(owner)) *ok = false;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -630,8 +652,10 @@ clio::run::TaskResume Runtime::AcceptMissing(std::string container,
   clio::run::u32 gone = 0;
   {
     std::istringstream in(container);
+    const bool named = static_cast<bool>(in >> gone);
+    const bool old = named && RefuseOldCopy(gone);
     std::lock_guard<std::mutex> g(owed_->mu_);
-    if (!(in >> gone) || !refusing_.load() || missing_.count(gone) == 0) {
+    if (!named || (!old && (!refusing_.load() || missing_.count(gone) == 0))) {
       *answer = "refused: this node does not wait for node " + container;
       CLIO_CO_RETURN;
     }

@@ -802,6 +802,9 @@ compose:
     #   that one has changes it lacks. If so, or if it can't be known, the
     #   node refuses its data ("Host is down") until the other one is back
     #   (its log names it; `clio-run pool give-up` ends the wait).
+    #   The same goes for a change of its own blobs that the node with their
+    #   copies misses: while the changed node is down, the other one refuses
+    #   those blobs rather than serve the older copies.
     #   false: changes go on without a third node, and a node that was down
     #   refuses its data until every other node has answered. With two nodes
     #   it is always like that. Default: true.

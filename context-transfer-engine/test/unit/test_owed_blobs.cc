@@ -62,6 +62,8 @@ using u64 = clio::run::u64;
 
 namespace {
 constexpr SteadyNs kSec = 1000000000ll;
+/** The store every peer has unless a test says otherwise. */
+constexpr u64 kStore = 9;
 /** Every time here is seconds after this, which the first round precedes. */
 const SteadyNs kNow = SteadyNow() + 3600 * kSec;
 
@@ -72,11 +74,12 @@ ChangeId Change(u64 k) { return ChangeId{(2ull << 48) | 77, k}; }
 OwedList Nothing() {
   OwedList l;
   l.vouches_ = true;
+  l.store_ = kStore;
   return l;
 }
 
 /** The same, with a mark that names `holder`, whose store is `store`. */
-OwedList Marked(u32 holder, u64 store = 0) {
+OwedList Marked(u32 holder, u64 store = kStore) {
   OwedList l = Nothing();
   OwedList::Mark m;
   m.holder_ = holder;
@@ -255,6 +258,25 @@ TEST_CASE("A missing peer that a mark names is waited for", "[owed]") {
   r.accepted.clear();
   r.live = {0, 2};
   REQUIRE(r.Known() == Lists::kWait);
+  r.Answer(2, Nothing());
+  REQUIRE(r.Known() == Lists::kIn);
+}
+
+TEST_CASE("A mark about old copies does not hold up the node's own blobs",
+          "[owed]") {
+  // 2 is down; its blobs' copies here missed changes (#1691). That says
+  // nothing about the blobs this node owns.
+  Round r;
+  r.live = {0};
+  const OwedList answer = Marked(2, OwedList::Mark::kOldCopies);
+  OwedList seen;
+  REQUIRE(OwedList::Decode(answer.Encode(), &seen));
+  REQUIRE(seen.marks_.size() == 1);
+  REQUIRE(seen.marks_[0].OldCopies());
+  r.Answer(0, seen);
+  REQUIRE(r.Known() == Lists::kIn);
+  // Nor has 2 lost anything when it is back: no store is named.
+  r.live = {0, 2};
   r.Answer(2, Nothing());
   REQUIRE(r.Known() == Lists::kIn);
 }

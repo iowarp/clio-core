@@ -215,7 +215,10 @@ clio::run::TaskResume Runtime::RecLoadAt(clio::run::u64 packed,
   rc = 0;
   rec->clear();
   *found = false;
-  auto g = cte_.AsyncTagGetXattr(FsUnpack(packed), kInodeKey, where);
+  // The flag lets a stand-in refuse a record that missed changes (#1691).
+  auto g = cte_.AsyncTagXattr(FsUnpack(packed), clio::cte::core::kTagXattrGet,
+                              InodeRecFlags(packed, where), kInodeKey,
+                              std::string(), 0, where);
   CLIO_CO_AWAIT(g);
   rc = static_cast<int>(g->GetReturnCode());
   if (standin != nullptr) *standin = rc == 0 && !g->keys_.empty();

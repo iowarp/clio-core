@@ -326,6 +326,7 @@ clio::run::TaskResume Runtime::AskPeer(clio::run::u32 peer, bool *ok) {
     const SteadyNs answered = SteadyNow();
     std::lock_guard<std::mutex> g(owed_->mu_);
     LogVoided(owed_->blobs_.Answer(peer, list, asked, answered));
+    AdoptOldCopies(list);
     unsettled_.store(owed_->blobs_.Unsettled(), std::memory_order_release);
     *ok = true;
   }
@@ -500,6 +501,8 @@ clio::run::TaskResume Runtime::HandoffPush(
     if (task->op_ != HandoffPushTask::kDelete) {
       NoteCopiesMissed(tag, name, task->Id().Container());
     }
+    CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
+    if (task->GetReturnCode() != 0) CLIO_CO_RETURN;  // it is sent again
     LogHandback(tag, name, task->offset_, task->age_plus_one_, false, 0);
     // The end of a round drops what the caches above hold from before it. One
     // that landed later (its stand-in was down when this node returned) must

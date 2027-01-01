@@ -807,7 +807,7 @@ clio::run::TaskResume Runtime::GetBlob(
       CLIO_CO_RETURN;
     }
   }
-  if (OwedRound()) {
+  if (OwedRound() || old_copies_.load(std::memory_order_acquire) != 0) {
     bool ok = true;
     CLIO_CO_AWAIT(AwaitMayServe(task->tag_id_, task->blob_name_.str(), &ok));
     if (!ok) {
@@ -1280,7 +1280,7 @@ clio::run::TaskResume Runtime::GetBlobSize(
       CLIO_CO_RETURN;
     }
   }
-  if (OwedRound()) {
+  if (OwedRound() || old_copies_.load(std::memory_order_acquire) != 0) {
     bool ok = true;
     CLIO_CO_AWAIT(AwaitMayServe(task->tag_id_, task->blob_name_.str(), &ok));
     if (!ok) {

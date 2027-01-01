@@ -107,6 +107,22 @@ TEST_CASE("a copy is not used until its holder has stored it", "[missed]") {
   REQUIRE(work[0].blobs_[0].name_ == "b");
 }
 
+TEST_CASE("a holder counts as old until nothing is listed for it",
+          "[missed]") {
+  MissedList l;
+  REQUIRE_FALSE(l.HasHolder(1));
+  l.Note(1, kTag, "a");
+  l.Note(2, kTag, "k", true);
+  REQUIRE(l.HasHolder(1));
+  REQUIRE(l.Holders() == std::set<u32>{1, 2});
+  auto work = l.Take([](u32 holder) { return holder == 1; });
+  REQUIRE(work.size() == 1);
+  REQUIRE(l.HasHolder(1));  // being copied
+  l.End(1, work[0].blobs_, true);
+  REQUIRE_FALSE(l.HasHolder(1));
+  REQUIRE(l.Holders() == std::set<u32>{2});
+}
+
 TEST_CASE("a change missed during the copy keeps the blob listed",
           "[missed]") {
   const std::string log = FreshLog("again");

@@ -283,6 +283,26 @@ bool MissedList::Sync() {
   return !log_.Unsynced() || log_.Sync();
 }
 
+bool MissedList::HasHolder(clio::run::u32 holder) const {
+  std::lock_guard<std::mutex> g(mu_);
+  for (const ByHolder *list : {&due_, &busy_, &unknown_}) {
+    auto it = list->find(holder);
+    if (it != list->end() && !it->second.empty()) return true;
+  }
+  return false;
+}
+
+std::set<clio::run::u32> MissedList::Holders() const {
+  std::set<clio::run::u32> holders;
+  std::lock_guard<std::mutex> g(mu_);
+  for (const ByHolder *list : {&due_, &busy_, &unknown_}) {
+    for (const auto &h : *list) {
+      if (!h.second.empty()) holders.insert(h.first);
+    }
+  }
+  return holders;
+}
+
 size_t MissedList::Size() const {
   std::lock_guard<std::mutex> g(mu_);
   size_t n = NumUnknown();

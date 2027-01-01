@@ -65,6 +65,13 @@ std::string Runtime::ListOwedTo(clio::run::u32 owner) {
   const SteadyNs now = SteadyNow();
   list.holds_dead_ = !ContainerAlive(owner);
   list.marks_ = MarksAbout(owner);
+  if (missed_.HasHolder(owner)) {
+    OwedList::Mark m;
+    m.holder_ = container_id_;
+    m.store_ = OwedList::Mark::kOldCopies;
+    m.token_ = NextChangeId();
+    list.marks_.push_back(m);
+  }
   list.store_ = MarkStore();
   list.vouches_ = vouches_.load();
   std::lock_guard<std::mutex> g(handoff_mu_);
