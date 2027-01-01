@@ -5961,6 +5961,112 @@ def t_returned_node_refuses_names(ctx):
     time.sleep(3)
 
 
+def _wrong_listings(ctx, nodes, want):
+  """Listings that succeed but lack a name of want[d], or show another one.
+  @return (wrong, failed): [(node, d, missing, extra)], [(node, d)]"""
+  wrong, failed = [], []
+  for i in nodes:
+    for d, names in want.items():
+      r = ctx.call(i, 'listdir', path=d)
+      if not r.get('ok'):
+        failed.append((i, d))
+      elif set(r['ret']) != names:
+        have = set(r['ret'])
+        wrong.append((i, d, sorted(names - have), sorted(have - names)))
+  return wrong, failed
+
+
+def _all_listed(ctx, want, what, timeout=120):
+  """Every node lists exactly want[d] in each d within `timeout` seconds."""
+  end = time.time() + timeout
+  while True:
+    wrong, failed = _wrong_listings(ctx, range(len(ctx.hosts)), want)
+    if not wrong and not failed:
+      return
+    ctx.check(time.time() < end, f'{what}: {len(wrong)} wrong listings '
+              f'{wrong[:3]}, {len(failed)} failed {failed[:3]}')
+    time.sleep(3)
+
+
+@test('second_outage_same_standin', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_second_outage_same_standin(ctx):
+  """The home of some directories is cut off twice, and no node dies. Between
+  the two, names are made and removed at the home and synced. In the second
+  outage the stand-in must serve the directories as the home left them, not as
+  it served them in the first (#1594)."""
+  home = len(ctx.hosts) - 1
+  others = range(home)
+  want = {d: {'probe'} for d in _dirs_homed_on(ctx, home, 4, 'so')}
+
+  def add(i, tag):
+    for d in want:
+      _sh_until(ctx, i, f"bash -c 'for k in 1 2 3; do echo 1 > {d}/{tag}_$k && "
+                        f"sync {d}/{tag}_$k || exit 1; done; sync {d}'",
+                f'creating {tag}')
+      want[d] |= {f'{tag}_{k}' for k in (1, 2, 3)}
+
+  def second():
+    wrong, _ = _wrong_listings(ctx, others, want)
+    ctx.check(not wrong, f'second outage: {len(wrong)} old listings: '
+                         f'{wrong[:3]}')
+    add(0, 'second')
+
+  _held_dead_and_back(ctx, home, lambda: add(0, 'first'))
+  _all_listed(ctx, want, 'after the first outage')
+  for d in want:
+    gone = [f'{d}/first_{k}' for k in (1, 2)]
+    _sh_until(ctx, home, f"bash -c 'rm -f {gone[0]} {gone[1]} && sync {d}'",
+              'removing')
+    want[d] -= {'first_1', 'first_2'}
+  add(home, 'between')
+  _held_dead_and_back(ctx, home, second)
+  _all_listed(ctx, want, 'after the second outage')
+
+
+@test('names_of_a_dead_standin', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_names_of_a_dead_standin(ctx):
+  """The home of some directories is cut off but keeps running. Files are made
+  through its stand-in and synced, the stand-in is killed, and the link is
+  back. No node may list the directories without those files; an error is
+  fine. Once the stand-in is back every node has them, and whatever the home
+  took meanwhile (#1567)."""
+  n = len(ctx.hosts)
+  home = n - 1
+  standin, writer = (home + 1) % n, (home + 2) % n
+  want = {d: {'probe'} for d in _dirs_homed_on(ctx, home, 4, 'ds')}
+
+  def outage():
+    for d in want:
+      _sh_until(ctx, writer,
+                f"bash -c 'for k in 1 2 3 4 5; do echo 1 > {d}/held_$k && "
+                f"sync {d}/held_$k || exit 1; done; sync {d}'", 'creating')
+      want[d] |= {f'held_{k}' for k in range(1, 6)}
+    _take_down(ctx, standin)
+
+  _cut_off_and_heal(ctx, home, [i for i in range(n) if i != home], outage)
+  up = [i for i in range(n) if i != standin]
+  end, made = time.time() + 60, 0
+  while time.time() < end:
+    wrong, _ = _wrong_listings(ctx, up, want)
+    ctx.check(not wrong, f'{len(wrong)} listings lack synced files while the '
+                         f'stand-in is down: {wrong[:3]}')
+    for d in want:
+      r = ctx.call(home, 'write_file', path=f'{d}/late_{made}', size=10,
+                   seed=1, fsync=True)
+      if r.get('ok'):
+        want[d].add(f'late_{made}')
+      elif ctx.call(home, 'stat', path=f'{d}/late_{made}').get('ok'):
+        want[d].add(f'late_{made}')  # failed after the name was made
+    made += 1
+    time.sleep(3)
+  ctx.note(f'{sum(len(w) for w in want.values()) - 6 * len(want)} files made '
+           f'at the home while its stand-in was down')
+  _bring_back(ctx, standin)
+  _all_listed(ctx, want, 'all nodes back')
+
+
 @test('refuses_in_every_start_order', 'fault', min_nodes=3,
       redeploy_after=True, timeout=2400, needs_replication=True)
 def t_refuses_in_every_start_order(ctx):
