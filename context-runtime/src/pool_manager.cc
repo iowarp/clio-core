@@ -974,6 +974,43 @@ static void FillExistingCreateOut(PoolManager *pm, Task *task, PoolId pool_id,
   container.get()->FillExistingCreate(task);
 }
 
+/** How often a create waits for another create's container to register. */
+static constexpr double kRegisterPollUs = 50.0;
+
+/**
+ * Finish a create whose pool exists already. The other create may still be
+ * building this node's container: wait for it to be registered, or the caller
+ * goes on with the pool's stateless static container (#1832). Create itself
+ * may still be running then; it is not waited for, since it may be waiting for
+ * this very task (nested creates).
+ * @param pm the pool manager
+ * @param task the create task; EIO if the other create failed
+ * @param pool_id the existing pool
+ * @param chimod_name the ChiMod the task asked for
+ */
+static TaskResume FinishExistingCreate(PoolManager *pm,
+                                       clio::run::shared_ptr<Task> &task,
+                                       PoolId pool_id,
+                                       const std::string &chimod_name) {
+  CLIO_TASK_BODY_BEGIN
+  // A pool whose container lives elsewhere (migrated) is not being created.
+  while (!pm->GetLocalContainer(pool_id) && pm->HasPool(pool_id) &&
+         pm->IsPoolCreating(pool_id)) {
+    CLIO_CO_AWAIT(clio::run::yield(kRegisterPollUs));
+  }
+  if (!pm->HasPool(pool_id)) {
+    HLOG(kError, "PoolManager: the create of pool {} that this one joined "
+         "failed", pool_id);
+    task->SetReturnCode(EIO);
+    CLIO_CO_RETURN;
+  }
+  FillExistingCreateOut(pm, task.get(), pool_id, chimod_name);
+  HLOG(kInfo, "PoolManager: Pool {} for ChiMod '{}' already exists, returning "
+       "existing pool", pool_id, chimod_name);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 TaskResume PoolManager::CreatePool(clio::run::shared_ptr<Task> &task) {
   CLIO_TASK_BODY_BEGIN
   if (!is_initialized_) {
@@ -1042,12 +1079,9 @@ TaskResume PoolManager::CreatePool(clio::run::shared_ptr<Task> &task) {
   if (!existing_pool_id.IsNull()) {
     // Pool with this name already exists, update task with existing pool ID
     create_task->new_pool_id_ = existing_pool_id;
-    FillExistingCreateOut(this, task.get(), existing_pool_id, chimod_name);
     was_created = false;
-    HLOG(kInfo,
-         "PoolManager: Pool with name '{}' for ChiMod '{}' already exists "
-         "with PoolId {}, returning existing pool",
-         pool_name, chimod_name, existing_pool_id);
+    CLIO_CO_AWAIT(
+        FinishExistingCreate(this, task, existing_pool_id, chimod_name));
     CLIO_CO_RETURN;
   }
 
@@ -1067,11 +1101,9 @@ TaskResume PoolManager::CreatePool(clio::run::shared_ptr<Task> &task) {
   // generation, but safety check)
   if (HasPool(target_pool_id)) {
     // Pool already exists by ID, task already has correct new_pool_id_
-    FillExistingCreateOut(this, task.get(), target_pool_id, chimod_name);
     was_created = false;
-    HLOG(kInfo,
-         "PoolManager: Pool {} already exists by ID, returning existing pool",
-         target_pool_id);
+    CLIO_CO_AWAIT(
+        FinishExistingCreate(this, task, target_pool_id, chimod_name));
     CLIO_CO_RETURN;
   }
 
@@ -1083,8 +1115,15 @@ TaskResume PoolManager::CreatePool(clio::run::shared_ptr<Task> &task) {
   PoolInfo pool_info(target_pool_id, pool_name, chimod_name, chimod_params,
                      num_containers);
 
-  // Store pool metadata first so InitAddressMap can find it
-  UpdatePoolMetadata(target_pool_id, pool_info);
+  // Store pool metadata first so InitAddressMap can find it. The checks above
+  // are not atomic with this: another create of the pool may have come first.
+  existing_pool_id = ClaimPool(target_pool_id, pool_info);
+  if (!existing_pool_id.IsNull()) {
+    create_task->new_pool_id_ = existing_pool_id;
+    CLIO_CO_AWAIT(
+        FinishExistingCreate(this, task, existing_pool_id, chimod_name));
+    CLIO_CO_RETURN;
+  }
   {
     // Re-created under a destroyed id: its periodic tasks are live again.
     std::lock_guard<std::mutex> lk(destroyed_pools_mu_);
@@ -1303,6 +1342,17 @@ void PoolManager::UpdatePoolMetadata(PoolId pool_id, const PoolInfo& info) {
 
   PoolMetaWriteLock lock(pool_metadata_mutex_);
   pool_metadata_[pool_id] = info;
+}
+
+PoolId PoolManager::ClaimPool(PoolId pool_id, const PoolInfo &info) {
+  PoolMetaWriteLock lock(pool_metadata_mutex_);
+  for (const auto &kv : pool_metadata_) {
+    if (kv.first == pool_id || kv.second.pool_name_ == info.pool_name_) {
+      return kv.first;
+    }
+  }
+  pool_metadata_.emplace(pool_id, info);
+  return PoolId::GetNull();
 }
 
 void PoolManager::ErasePoolMetadata(PoolId pool_id) {
