@@ -96,6 +96,7 @@ compose:
     flush_period_ms: 10000              # dirty-copy flush period; 0 = off
     flush_fill_pct: 80
     flush_dirty_mb: 256
+    write_around_kb: 0
     flush_pool: "568.0"
     fallback_to_persistent: true
 </pre>
@@ -154,6 +155,11 @@ malformed value is logged and leaves that key at its default.</p>
   data were written since the last one started, so flushing keeps pace with
   the writes and an fsync finds little left to do. Default 256; 0 disables
   it.</dd>
+  <dt><code>write_around_kb</code></dt>
+  <dd>A write of at least this many KiB to a blob this node owns and holds no
+  copy of goes straight to the persistent core. Buffering a stream of whole
+  pages costs memory copies and saves no device write. A batch does so when
+  all its records qualify. Default 0: every write is buffered.</dd>
   <dt><code>flush_pool</code></dt>
   <dd>The pool a flushed range of another node's blob is sent to on that
   blob's owner. The default configuration sets the <a href="/modules/shm-cache.html">shm cache</a> (568.0), which

@@ -18,23 +18,24 @@ from suite import redeploy, test
 from tests_replcache import _start_node, _stop_node
 
 # Files with attributes of which one is removed, shortened or replaced, or
-# all are removed: by the file's number modulo 4.
+# all are removed: by the file's number modulo 4. The last 16 never had any.
 _XATTRS = r"""
 import errno, json, os, sys
 root, op = sys.argv[1:3]
-N, wrong = 64, []
+N, HAD, wrong = 80, 64, []
 def want(i, late):
   w = {'user.a': b'a' * 300, 'user.b': b'b' * 300, 'user.c': b'c' * 300}
   if i % 4 == 0: del w['user.c']
   if i % 4 == 1: w['user.b'] = b'short'
   if i % 4 == 2: w['user.c'] = b'C' * 300
-  if i % 4 == 3: w = {}
+  if i % 4 == 3 or i >= HAD: w = {}
   if late and i % 8 < 4: w['user.late'] = b'late'
   return w
 for i in range(N):
   p = f'{root}/x{i}'
   if op == 'make':
     fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o644)
+    if i >= HAD: os.fsync(fd); os.close(fd); continue
     for k in 'abc': os.setxattr(p, 'user.' + k, (k * 300).encode())
     os.fsync(fd)
     if i % 4 == 0: os.removexattr(p, 'user.c')

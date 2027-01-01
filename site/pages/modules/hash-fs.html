@@ -1,44 +1,43 @@
 <!--
 title: hash_fs
-heading: hash_fs: <em>hashed homes, the kernel as the cache.</em>
-description: The hash_fs module, the distributed FUSE filesystem with no metadata server and no shared memory: its inode records, extendible-hash directory blocks and block logs, how each runtime container budgets memory, which CTE and stream calls make it durable, where every item lives in a cluster, and the daemon leases that let the kernel cache names and attributes.
+heading: hash_fs: <em>hashed homes, no metadata server.</em>
+description: The hash_fs module, the default distributed filesystem with no metadata server and no shared memory: its inode records, extendible-hash directory blocks and block logs, how each runtime container budgets memory, which CTE and stream calls make it durable, where every item lives in a cluster, and the leases that keep cached copies exact.
 eyebrow: Modules · Files and streams
-lede: hash_fs is the distributed namespace behind CLIO_FS_BACKEND=hash. Every directory block, inode and page has one home container chosen by a hash, which is the only writer of that item. The FUSE daemon keeps no namespace of its own; the kernel caches names and attributes under leases that the homes revoke before a change is acknowledged.
-facts: Library | clio_cte_hash_fs ; Pool name | clio_cte_hash_fs (CLIO_HFS_POOL) ; Backend | CLIO_FS_BACKEND=hash (Linux) ; Build option | CLIO_CTE_ENABLE_HASH_FS (ON) ; Source | context-transfer-engine/hash_fs
+lede: hash_fs is the default filesystem chimod: the pool GenericFs, the FUSE mount and the I/O adapters use when CLIO_FS_POOL is unset. Every directory block, inode and page has one home container chosen by a hash, which is the only writer of that item. Clients keep no namespace of their own; copies cached by other containers are kept exact by leases that the homes revoke before a change is acknowledged.
+facts: Library | clio_cte_hash_fs ; Pool name | clio_cte_hash_fs (the CLIO_FS_POOL default) ; Build option | CLIO_CTE_ENABLE_HASH_FS (ON) ; Source | context-transfer-engine/hash_fs
 -->
 <h2>What it is</h2>
-<p>hash_fs started as a copy of the <a href="/modules/filesystem.html">filesystem
-module</a> and keeps its storage model: directory blocks split by extendible
-hashing, inode records as tag attributes, 1 MiB page blobs and sizes in the
-<a href="/modules/stream.html">stream module</a>. What it removed is
-everything the client side kept in shared memory. hash_fs has no attribute
-mirror, no namespace segment, no size table and no directory-generation
-table. The kernel's dentry, attribute and page caches are the client cache,
-and a lease protocol between each runtime container and each FUSE daemon
-keeps them exact.</p>
+<p>hash_fs is the filesystem every entry point reaches by default. Its
+storage model: directory blocks split by extendible hashing, inode records
+as tag attributes, 1 MiB page blobs and sizes in the
+<a href="/modules/stream.html">stream module</a>. Nothing is kept in shared
+memory on the client side: hash_fs has no attribute mirror, no namespace
+segment, no size table and no directory-generation table. It replaces the
+former <code>clio_cte_filesystem</code> module, with the same compose keys
+(<code>next_pool_id</code>, <code>metadata_log_path</code>,
+<code>stream_pool_id</code>, ...).</p>
 <ul>
   <li><strong>Runtime side</strong>: one hash_fs container per node. Path
   operations go to the local container, which resolves the path from its
   copies of directory blocks and sends changes to the items' homes.</li>
-  <li><strong>FUSE side</strong>: <code>clio_cte_fuse</code> with
-  <code>CLIO_FS_BACKEND=hash</code> runs a low-level libfuse session. Every
-  callback is one hash_fs task to the local container, including reads and
-  writes.</li>
+  <li><strong>Client side</strong>: the hash_fs client library implements
+  the <code>clio::cte::fs::Filesystem</code> interface. GenericFs loads it for
+  a hash_fs pool, so <code>clio_cte_fuse</code>, the POSIX, STDIO and MPI-IO
+  interceptors and the HDF5 VFD all reach it the same way. Every call is a
+  hash_fs task to the local container, including reads and writes.</li>
   <li><strong>Storage</strong>: CTE tags and blobs only, at
   <code>next_pool_id</code> (pages, xattrs, system records) and
   <code>meta_pool_id</code> (directory blocks).</li>
 </ul>
 <p><a href="/modules/shm-hashfs.html">shm_hashfs</a> is the same module with
-the file data path moved into the FUSE daemon. The
+the file data path moved into the client process. The
 <a href="/design/fs-backends.html">filesystem backends</a> page compares the
-four FUSE filesystems.</p>
+four filesystem chimods.</p>
 
 <h2>Composing and mounting it</h2>
 <p>hash_fs is a pool. Compose it after the chain and the stream pool, then
-mount. The shipped <code>clio_default.yaml</code> composes the
-<code>clio_cte_filesystem</code> module at 560.0 instead; to run hash_fs,
-change that entry's <code>mod_name</code> and <code>pool_name</code> as below.
-The <code>clio_fs_suite</code> test harness composes it the same way.</p>
+mount. The shipped <code>clio_default.yaml</code> composes it at 560.0 as
+below.</p>
 <pre data-label="yaml">
 compose:
   # ... bdevs, cores, replication, write-back, shm cache (568.0) ...
@@ -61,11 +60,12 @@ compose:
     # case_insensitive: false
 </pre>
 <pre data-label="bash">
-CLIO_FS_BACKEND=hash clio_cte_fuse /mnt/clio
+clio_cte_fuse /mnt/clio
 </pre>
-<p>The daemon finds the pool by the name <code>clio_cte_hash_fs</code>, or
-by <code>CLIO_HFS_POOL</code> (a name or a <code>major.minor</code> id). It
-creates nothing.</p>
+<p>The mount and the adapters find the pool by the name in
+<code>CLIO_FS_POOL</code> (a name or a <code>major.minor</code> id), default
+<code>clio_cte_hash_fs</code>. GenericFs asks the runtime which chimod runs
+that pool and loads its client, so nothing names hash_fs.</p>
 
 <h2 id="structures">Data structures</h2>
 <figure class="diagram">
@@ -134,8 +134,8 @@ process and across opens, and <code>seekdir</code> works across splits.</p>
   <thead><tr><th>Process</th><th>Holds</th><th>Bound</th></tr></thead>
   <tbody>
     <tr><td>Runtime, each hash_fs container</td><td>The directory blocks and inodes it is home for (the one writable copy), copies of blocks and inodes homed elsewhere, open handles, the holders and leases of each item</td><td>Home items: <code>CLIO_HASH_FS_CACHE_MB</code>, default 256 MiB per container. Copies: dropped when unused for one lease period.</td></tr>
-    <tr><td>FUSE daemon</td><td>An inode-to-parent-and-name map (paths are rebuilt from it), per-inode lease state, the whole listing of each open directory handle, per-file sticky data errors</td><td>No budget; the kernel's references bound it</td></tr>
-    <tr><td>Kernel</td><td>Dentries, negative dentries (one-container volumes), attributes, page cache</td><td>Lease-limited timeouts</td></tr>
+    <tr><td>Client process (FUSE daemon, adapters)</td><td>The hash_fs client's descriptor table and open handles</td><td>Open descriptors</td></tr>
+    <tr><td>Kernel (FUSE mount)</td><td>Nothing cached: <code>clio_cte_fuse</code> sets entry, attribute and negative timeouts to 0 and drops the page cache on open</td><td>None</td></tr>
     <tr><td>Shared memory</td><td>Only the per-call IPC buffer that carries a Read or Write task's bytes</td><td>The call's size</td></tr>
   </tbody>
 </table></div>
@@ -250,23 +250,23 @@ holder.</p>
   (<code>CLIO_FS_LEASE_RENEW=0</code> turns that off). A home that cannot
   reach a holder waits out its lease plus 2 s of slack, so a partitioned node
   delays a change rather than serving a stale name.</li>
-  <li><strong>Between a container and FUSE daemons.</strong> A daemon's
-  lookup or getattr takes a lease: attribute (an inode, and a directory's
-  listing), entries (every name in a directory, including negative ones) or
-  one name, for at most 10 s. A change is acknowledged only after every
-  leasing daemon has acknowledged the revoke or its lease has run out
-  (revoke-before-ack). Revokes travel back on a long-poll
-  <code>LeasePoll</code> task, and the daemon turns them into
-  <code>notify_inval_inode</code> and entry invalidations. The daemon that
-  made the change does not have to acknowledge it
-  (<code>CLIO_HASH_FS_LEASE_SKIP_ORIGIN=1</code>, the default); its kernel
-  takes the change from the reply.</li>
+  <li><strong>Between a container and lease-holding clients.</strong> A
+  client that caches names (a <code>LeaseHolder</code> in the hash_fs client
+  library) can take a lease with its lookup or getattr: attribute (an inode,
+  and a directory's listing), entries (every name in a directory, including
+  negative ones) or one name, for at most 10 s. A change is acknowledged only
+  after every leasing client has acknowledged the revoke or its lease has run
+  out (revoke-before-ack). Revokes travel back on a long-poll
+  <code>LeasePoll</code> task. The client that made the change does not have
+  to acknowledge it (<code>CLIO_HASH_FS_LEASE_SKIP_ORIGIN=1</code>, the
+  default). The <code>clio_cte_fuse</code> mount takes no leases: it keeps
+  the kernel's caches off, so every call reaches the container.</li>
 </ul>
 <p>So names, listings, sizes, modes, mtimes and xattrs are exact on every
 node when a change returns. One relaxation: a create, unlink or rename in a
-directory does not wait for other daemons to drop the directory's cached
-attributes, so another node can report the directory's old mtime and size
-for up to one lease (10 s).</p>
+directory does not wait for leasing clients to drop the directory's cached
+attributes, so such a client on another node can report the directory's old
+mtime and size for up to one lease (10 s).</p>
 
 <h3>Operations</h3>
 <dl class="notes">
@@ -298,38 +298,26 @@ for up to one lease (10 s).</p>
   record whose target is stored in the record.</dd>
   <dt>readdir</dt>
   <dd><code>ReaddirRange</code> returns up to 8192 entries per call from a
-  stable offset, reading whole blocks; pending rows are hidden. The daemon
-  fetches the listing at <code>opendir</code>. A row in the middle of a
+  stable offset, reading whole blocks; pending rows are hidden. A row in the middle of a
   rename can appear under both names or neither.</dd>
   <dt>appends</dt>
-  <dd>The FUSE daemon reserves the offset at the inode's home
+  <dd>An append reserves the offset at the inode's home
   (<code>AdvanceSize</code> with reserve set), which returns the old end.
   hash_fs uses the stream pool for sizes only, not its deferred-append
   staging.</dd>
 </dl>
 
-<h2 id="fuse">The FUSE daemon</h2>
+<h2 id="fuse">Data path from a client</h2>
 <ul>
-  <li>Low-level libfuse (<code>FUSE_USE_VERSION 35</code>), Linux only.
-  Parallel directory operations, asynchronous reads and symlink caching are
-  on; <code>readdirplus</code> and <code>AUTO_INVAL_DATA</code> are off.
-  <code>max_write</code> and <code>max_readahead</code> are 1 MiB.</li>
-  <li>Entry and attribute timeouts are the time left on the lease. Negative
-  dentries, cached listings and the kernel writeback cache are used only on
-  a one-container volume (<code>CLIO_HASH_FS_WRITEBACK_CACHE=0</code> turns
-  the last off). <code>keep_cache</code> is set on open only while the
-  attribute lease is held, which gives close-to-open.</li>
-  <li>Data: the daemon copies the bytes into an IPC buffer and sends a
+  <li>The hash_fs client copies the bytes into an IPC buffer and sends a
   <code>Write</code> or <code>Read</code> task to the local container, which
   puts or gets each page through the chain at <code>next_pool_id</code>
   (through the shm cache's flusher when 568.0 is the chain top) and, for a
-  write, raises the size at the inode's home before replying. With
-  <code>CLIO_HFS_SHARED_DIRECT_IO=1</code> (default), a write open of a file
-  another node is writing gets direct I/O, so concurrent shared-file writers
-  send one request per write; <code>CLIO_HFS_JOB_DIRECT_IO=1</code>
-  (default) extends that to ranks of a multi-node MPI or Slurm job.</li>
-  <li>Data errors are sticky: they surface on every later flush and
-  fsync.</li>
+  write, raises the size at the inode's home before replying.</li>
+  <li>The <code>clio_cte_fuse</code> mount adds no policy of its own: each
+  FUSE operation is one call on the client, the kernel's attribute and name
+  caches are off (timeouts of 0) and its page cache is dropped on every open.
+  See <a href="/design/filesystem.html">Filesystem and FUSE</a>.</li>
 </ul>
 
 <h2>Configuration</h2>
@@ -343,19 +331,16 @@ for up to one lease (10 s).</p>
 <code>data_score_head_pages</code> (1). The environment variables, all
 documented in <code>clio_default.yaml</code>:</p>
 <dl class="notes">
-  <dt>CLIO_HFS_POOL</dt><dd>FUSE daemon: the pool, by name or id. Default <code>clio_cte_hash_fs</code>.</dd>
+  <dt>CLIO_FS_POOL</dt><dd>Clients (FUSE mount, adapters): the filesystem pool, by name or id. Default <code>clio_cte_hash_fs</code>.</dd>
   <dt>CLIO_HASH_FS_CACHE_MB</dt><dd>Runtime: home-item budget per container. Default 256.</dd>
   <dt>CLIO_HASH_FS_LOCAL_INODE_HOME</dt><dd>Runtime: home a created-and-opened file on the creating node. Default 0.</dd>
-  <dt>CLIO_HASH_FS_LEASE_SKIP_ORIGIN</dt><dd>Runtime: a change does not wait for the revoke ack of the daemon it came from. Default 1.</dd>
+  <dt>CLIO_HASH_FS_LEASE_SKIP_ORIGIN</dt><dd>Runtime: a change does not wait for the revoke ack of the client it came from. Default 1.</dd>
   <dt>CLIO_HFS_SKIP_COVERED_SIZE</dt><dd>Runtime: a write inside the size the writer's container holds in a live leased copy is acknowledged without a size round trip to the home. Default 1.</dd>
-  <dt>CLIO_HASH_FS_WRITEBACK_CACHE</dt><dd>FUSE daemon: the kernel writeback cache on a one-container volume. Default 1.</dd>
-  <dt>CLIO_HFS_SHARED_DIRECT_IO, CLIO_HFS_JOB_DIRECT_IO</dt><dd>FUSE daemon: direct I/O for files written from several nodes, and for multi-node job ranks. Default 1.</dd>
   <dt>CLIO_HASH_FS_STATS_S</dt><dd>Both sides: log counters every N seconds. Default 0, off.</dd>
 </dl>
 
 <h2>Limits</h2>
 <ul>
-  <li>Linux only (the low-level session).</li>
   <li>Inode records are tag attributes; their redundancy is whatever the
   chain gives tag attributes (the replication module copies them).</li>
   <li>Rename is a multi-step protocol. A crash in the middle of a file rename

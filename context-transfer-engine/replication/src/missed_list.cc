@@ -177,20 +177,21 @@ bool MissedList::Unknown(const TagId &tag, const std::string &name) const {
   return false;
 }
 
-void MissedList::Settle(const TagId &tag, const std::string &name) {
+void MissedList::Settle(const TagId &tag, const std::string &name,
+                        bool xattr) {
   if (NumUnknown() == 0) return;
-  const std::string key = Key(tag, name, false);
+  const std::string key = Key(tag, name, xattr);
   std::lock_guard<std::mutex> g(mu_);
   std::vector<clio::run::u32> holders;
   for (const auto &h : unknown_) {
     if (h.second.count(key) != 0) holders.push_back(h.first);
   }
   for (const clio::run::u32 holder : holders) {
-    const Blob b{tag, name, false};
+    const Blob b{tag, name, xattr};
     Erase(&unknown_, holder, key);
     --num_unknown_;
     due_[holder].try_emplace(key, b);
-    LogLocked(kMissed, holder, b);
+    LogLocked(xattr ? kMissedXattr : kMissed, holder, b);
   }
 }
 

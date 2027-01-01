@@ -409,6 +409,13 @@ public:
   clio::run::u64 TakeCommitCut(std::vector<CommitShardSeq> *shards = nullptr);
 
   /**
+   * End the pause before the next commit round if the devices have stopped
+   * taking data: then nothing is gained by making fsyncs wait. Called by
+   * every fsync that waits for a round.
+   */
+  void EndCommitPauseIfQuiet();
+
+  /**
    * A commit round (#1615): take the cut, sync every device, flush the
    * allocation logs, then fsync the WAL shards and write and fsync a commit
    * record naming the cut, all in parallel and off the worker. After a power loss replay keeps exactly the records such a
@@ -432,17 +439,31 @@ public:
   clio::run::TaskResume RunCommitRound(clio::run::u64 &synced,
                                        clio::run::u32 &rc);
 
+  /** The WAL shard fsyncs of one commit round, running on sync_pool_. Shared
+   *  with those calls, which can outlive the round's coroutine. */
+  struct LogSyncs {
+    std::atomic<size_t> left{0};
+    std::atomic<bool> ok{true};
+  };
+
   /**
-   * A commit round's last step, on sync_pool_ while the task yields: fsync
-   * every WAL shard and append the commit record (naming `tails`) and fsync
-   * it, all in parallel. A shard with nothing new returns at once, after
-   * any fsync already running on it.
-   * @param cut every WAL record below it is written and its data durable
+   * Start an fsync of every WAL shard on sync_pool_ (one with nothing new
+   * returns once an fsync already running on it has finished).
+   * @return their state; done when `left` is 0
+   */
+  std::shared_ptr<LogSyncs> StartLogSyncs();
+
+  /**
+   * A commit round's last step, while the task yields: wait for the WAL shard
+   * fsyncs, then write and fsync the commit record.
+   * @param cut every WAL record below it gets committed
    * @param tails the shards whose newest record was not known durable
+   * @param logs the running fsyncs, started after the cut was taken
    * @param ok OUT true when the shards and the commit record are durable
    */
-  clio::run::TaskResume SyncLogsAndCommit(
-      clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok);
+  clio::run::TaskResume CommitLogs(clio::run::u64 cut,
+                                   const std::vector<CommitShardSeq> &tails,
+                                   std::shared_ptr<LogSyncs> logs, bool &ok);
 
   /**
    * Have a step done by every commit round before its commit record is
@@ -1237,6 +1258,56 @@ private:
    * @return 0 or a kTagXattr*Rc
    */
   clio::run::u32 RunTagXattr(TagXattrTask &t);
+  /**
+   * Whether this container changed a key in place of its owner
+   * (kTagXattrStandIn) and the owner has not replaced it since. Caller holds
+   * tag_xattr_mu_, as for the *Locked functions below.
+   * @param tag_id the tag
+   * @param key the key (empty = any key of the tag)
+   */
+  bool StandInMarkedLocked(const TagId &tag_id, const std::string &key) const;
+  /**
+   * Store one key in memory and in the WAL.
+   * @param tag_id the tag
+   * @param key the key
+   * @param value the value
+   */
+  void PutTagXattrLocked(const TagId &tag_id, const std::string &key,
+                         const std::string &value);
+  /**
+   * Remove one key from memory and log that.
+   * @param tag_id the tag
+   * @param key the key (empty = every key, marks included)
+   * @return whether there was anything to remove
+   */
+  bool DropTagXattrLocked(const TagId &tag_id, const std::string &key);
+  /**
+   * kTagXattrSet.
+   * @param tag_id the tag
+   * @param key the key
+   * @param value the value
+   * @param flags kTagXattrCreate / Replace / StandIn / Copy
+   * @return 0 or a kTagXattr*Rc
+   */
+  clio::run::u32 SetTagXattrLocked(const TagId &tag_id, const std::string &key,
+                                   const std::string &value,
+                                   clio::run::u32 flags);
+  /**
+   * kTagXattrDel.
+   * @param tag_id the tag
+   * @param key the key (empty = every key)
+   * @param flags kTagXattrMustExist / StandIn / Copy
+   * @return 0 or a kTagXattr*Rc
+   */
+  clio::run::u32 DelTagXattrLocked(const TagId &tag_id, const std::string &key,
+                                   clio::run::u32 flags);
+  /**
+   * kTagXattrCatchUp.
+   * @param t the task
+   * @param key its key (empty, with kTagXattrAbsent = every key)
+   * @return 0, or kTagXattrChangedHereRc with nothing changed
+   */
+  clio::run::u32 CatchUpTagXattrLocked(TagXattrTask &t, const std::string &key);
   /**
    * Append one xattr change to this worker's tag WAL shard (no-op without a
    * WAL).
@@ -2263,6 +2334,14 @@ private:
 
   /** Concurrent fsyncs share commit rounds (CommitRound). */
   GroupCommit group_commit_;
+  /** Bytes written to devices since the last commit round started. */
+  std::atomic<clio::run::u64> bytes_since_commit_{0};
+  /** When the last commit round started (steady ms; for CommitPause). */
+  std::atomic<clio::run::u64> commit_started_ms_{0};
+  /** bytes_since_commit_ when a waiting fsync last looked, and when it last
+   *  changed or a round last ended (steady ms; EndCommitPauseIfQuiet). */
+  std::atomic<clio::run::u64> commit_seen_bytes_{0};
+  std::atomic<clio::run::u64> commit_moved_ms_{0};
 
   /** The WAL's commit points (#1615); open while the WAL is. */
   CommitLog commit_log_;

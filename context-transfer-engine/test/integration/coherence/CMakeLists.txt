@@ -1,8 +1,8 @@
 # 4-node cache-coherence suite (issue #886 distributed coherence).
 #
 # Builds the collective coherence binary (every node runs it) and registers
-# a Docker-based ctest that spins up the 4-node cluster with the full
-# default chain (cache -> replication -> core) composed on every node.
+# a Docker-based ctest that spins up the 4-node cluster with the chain
+# shm cache -> replication -> core composed on every node.
 
 cmake_minimum_required(VERSION 3.10)
 
@@ -20,7 +20,7 @@ target_link_libraries(test_cache_coherence
 )
 add_dependencies(test_cache_coherence
     clio_run clio_cte_core_runtime
-    clio_cte_replication_runtime clio_cte_cache_runtime)
+    clio_cte_replication_runtime clio_cte_core_shm_cache_writethru_runtime)
 
 # IOR-like chain benchmark (not a ctest; driven manually / by bench scripts).
 add_executable(bench_chain bench_chain.cc)
@@ -35,7 +35,7 @@ target_link_libraries(bench_chain
 )
 add_dependencies(bench_chain
     clio_run clio_cte_core_runtime
-    clio_cte_replication_runtime clio_cte_cache_runtime)
+    clio_cte_replication_runtime clio_cte_core_shm_cache_writethru_runtime)
 
 set(COHERENCE_TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 

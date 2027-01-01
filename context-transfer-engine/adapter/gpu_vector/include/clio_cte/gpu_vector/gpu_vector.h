@@ -372,8 +372,7 @@ class Vector {
    */
   /**
    * Storage pool when the caller names none: CLIO_GV_STORAGE_POOL="maj.min"
-   * (e.g. "563.0", the CTE cache module, for tag-scoped node-local caching of
-   * remote-owned pages), else the CTE core.
+   * (a pool that speaks the core's task interface), else the CTE core.
    */
   static clio::run::PoolId DefaultStoragePool() {
     const char *e = std::getenv("CLIO_GV_STORAGE_POOL");

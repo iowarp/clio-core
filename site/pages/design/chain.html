@@ -53,9 +53,7 @@ copy, where, and when.</p>
   acknowledges a write once it is in the volatile core, and flushes it
   through replication to the persistent core. The compressor entry is
   shipped commented out, as is the indexer, and checkpoint pools are
-  created on demand. The
-  cache module described below (563.0) is optional and not composed by
-  default.</figcaption>
+  created on demand.</figcaption>
 </figure>
 
 <h3>Why this order</h3>
@@ -152,60 +150,6 @@ forwarded to an owner that dies mid-flight are retried.</p>
   </ul>
   <p>Space per synced byte is roughly <em>1 + replicas + remote
   copies</em>, plus any cache copy.</p>
-</div>
-
-<h2 id="cache">Cache: the optional locality layer</h2>
-<p>The cache module (<code>clio_cte_cache</code>, 563.0) is built but not
-composed in the default chain. The cache keeps a <strong>node-local, untransformed copy</strong> of
-each blob a node uses but does not own. Requests to the cache are routed to
-the <em>submitter's</em> node, so a process touching its own data stays
-local, and only the authoritative hop crosses the network.</p>
-<p>Its central invariant is that <em>a cache copy that exists is complete
-and current</em>. Reads can therefore try the local copy without first
-probing its size.</p>
-
-<h3>Writes: write-through with owner-driven invalidation</h3>
-<ul>
-  <li><strong>On the owner's own node, nothing is cached.</strong> The
-  primary is already local, and a copy there would sit outside the
-  invalidation protocol.</li>
-  <li><strong>Elsewhere, the local copy is updated first.</strong> If no
-  copy exists and the put covers the blob from offset 0, one is created
-  speculatively.</li>
-  <li><strong>The authoritative put then goes to the owner.</strong> The
-  owner invalidates every other registered copy and registers this one,
-  atomically under the blob's write token. Because the local write
-  happens before registration, any later write by another node is
-  guaranteed to invalidate it.</li>
-  <li><strong>If the authoritative put fails</strong>, or the blob turns
-  out to extend beyond what this put wrote, the local copy is discarded. A
-  cache problem never fails a put.</li>
-</ul>
-<p>The cache was originally write-back, with a dirty set and a flush
-sweep. It was changed to write-through, so an acknowledged write is
-always on the authoritative path, and so 4 KiB writes no longer trigger
-re-pushes of the whole blob.</p>
-
-<h3>Reads: fetch, populate, register with a version check</h3>
-<p>On a miss, the cache reads from the owner straight into the caller's
-buffer, then populates the local copy. It registers the copy
-<em>conditionally on the version it read</em>. If the owner's content has
-moved on in the meantime, registration is refused and the copy deleted. A
-population that fails partway deletes the whole copy, because a
-half-written copy once served another file's old extents.</p>
-
-<h3>Retention</h3>
-<p>The cache has no LRU of its own. Copies are ordinary core replicas,
-with a score floor (default 0.5) that the organizer will not demote
-below. Only real capacity pressure in the core reclaims them, and they
-are the first thing reclaimed.</p>
-<div class="callout">
-  <p><strong>Tradeoffs.</strong> A remote-owned put costs one extra local
-  write. A miss costs a remote read, a local write and a registration
-  round trip. Partial writes to blobs with no existing copy are cached only
-  when they are next read. On multi-node clusters, batched puts are not
-  mirrored into the cache, because batches carry no origin
-  registration.</p>
 </div>
 
 <h2 id="indexer">Indexer: semantic search</h2>

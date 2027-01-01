@@ -12,9 +12,11 @@
 // backend base types they pull in.
 #include <clio_ctp/memory/backend/posix_shm_mmap.h>
 #include <atomic>
+#include <condition_variable>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 
 namespace clio::run::bdev {
 
@@ -93,6 +95,16 @@ class MemBdevTransport : public BdevTransport {
    * @return Bytes of host memory currently committed by this bdev.
    */
   clio::run::u64 CommittedRamBytes() const;
+
+  /**
+   * Bytes of the shared mapping whose pages are populated, or claimed by a
+   * thread that is populating them. Offsets below it cost no page faults.
+   *
+   * @return The populated watermark, 0 for a device without a shared mapping.
+   */
+  clio::run::u64 PopulatedBytes() const {
+    return populated_bytes_.load(std::memory_order_acquire);
+  }
 
   /**
    * Size of one RAM page, in bytes. Pool offset `off` falls in page
@@ -223,12 +235,42 @@ class MemBdevTransport : public BdevTransport {
   // watermark advances by CAS — no lock — because population is ADVISORY: a
   // thread that observes an advanced watermark before the winner's BulkFault
   // finishes just demand-faults those pages exactly as before. Committed
-  // memory stays <= round_up(allocation high-water mark, unit): capacity that
-  // is never allocated is never touched.
+  // memory stays <= round_up(allocation high-water mark, unit) plus the
+  // look-ahead below: a device that is never written is never touched.
   clio::run::u64 populate_unit_ = 64ULL << 20;
   std::atomic<clio::run::u64> populated_bytes_{0};
-  /** Bulk-fault [populated_bytes_, round_up(end, unit)) if end crosses it. */
+  /** Bulk-fault [populated_bytes_, round_up(end, unit)) if end crosses it,
+   *  and have the helper threads stay ahead of it. */
   void EnsurePopulated(clio::run::u64 end);
+  /** Bulk-fault (and pin, with a GPU) a span the caller claimed by advancing
+   *  populated_bytes_ over it.
+   *  @param begin first byte of the span
+   *  @param end one past its last byte */
+  void PopulateSpan(clio::run::u64 begin, clio::run::u64 end);
+
+  // Populating on the allocating worker stalls it for a whole unit, and every
+  // copy that lands in the span meanwhile takes its own faults: the first
+  // pass over an 8 GB tier ran at about half speed. Helper threads therefore
+  // populate populate_ahead_ bytes past the allocation high-water mark; a
+  // worker does it itself only when they fall behind. They start with the
+  // first allocation and end once the whole mapping is populated.
+  static constexpr int kPopulateThreads = 2;
+  static constexpr clio::run::u64 kPopulateAheadUnits = 8;
+  clio::run::u64 populate_ahead_ = 0;       /**< bytes; 0: no helpers */
+  std::atomic<clio::run::u64> ahead_goal_{0}; /**< populate up to here */
+  std::mutex ahead_mu_;                     /**< guards the three below */
+  std::condition_variable ahead_cv_;
+  std::vector<std::thread> ahead_threads_;
+  bool ahead_stop_ = false;
+  /** Decide how far ahead to populate (CLIO_POPULATE_AHEAD=<size> overrides,
+   *  0 turns the helpers off). Call once the mapping exists. */
+  void InitPopulateAhead();
+  /** Ask the helpers to populate past an allocation that ends at `end`. */
+  void RequestAhead(clio::run::u64 end);
+  /** Body of a helper thread. */
+  void AheadLoop();
+  /** Stop and join the helpers; the mapping may go away afterwards. */
+  void StopAhead();
   /** SHM spans EnsurePopulated pinned for async GPU DMA; unpinned in
    *  Destroy() before the mapping is torn down. */
   std::mutex pinned_spans_mu_;

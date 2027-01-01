@@ -278,6 +278,44 @@ struct SnapshotTurn {
 constexpr double kOffWorkerPollUs = 1000.0;
 /** How often a caller waiting for a group commit round checks it (us). */
 constexpr double kCommitWaitPollUs = 50.0;
+/** Write rate (bytes per ms) between two commit rounds from which the next one
+ *  waits (CommitPause): 200 MB/s. Small-file work stays below it, and its
+ *  fsyncs must not wait. A rate, not an amount: rounds back to back each
+ *  cover little, and those are the ones to space out. */
+constexpr clio::run::u64 kCommitPauseBytesPerMs = 200 * 1000;
+/** Least bytes since the last round for its rate to count. */
+constexpr clio::run::u64 kCommitPauseMinBytes = 8ull << 20;
+/** The pause ends early once no write has completed for this long (ms). */
+constexpr clio::run::u64 kCommitQuietMs = 30;
+/** The pause is this many times as long as the round before it took. */
+constexpr clio::run::u64 kCommitPauseRounds = 4;
+
+/**
+ * Pause before the next commit round while a lot of data is being written.
+ * Every round makes the drives flush their caches, and rounds back to back
+ * nearly halve what they write (ior-easy's closing fsyncs). A caller that
+ * arrives meanwhile shares the next round; none returns before its round.
+ * @param bytes written since the round before the one that just ended
+ * @param since_ms time since that round started
+ * @param round_ms how long the round that just ended took
+ * @return the pause, at most CLIO_COMMIT_PAUSE_MS; 0 (the default) starts
+ *         rounds back to back
+ */
+std::chrono::milliseconds CommitPause(clio::run::u64 bytes,
+                                      clio::run::u64 since_ms,
+                                      clio::run::u64 round_ms) {
+  static const clio::run::u64 most = [] {
+    const char *e = std::getenv("CLIO_COMMIT_PAUSE_MS");
+    const long v = e != nullptr ? std::atol(e) : 0;
+    return v > 0 ? static_cast<clio::run::u64>(v) : 0;
+  }();
+  if (bytes < kCommitPauseMinBytes ||
+      bytes / std::max<clio::run::u64>(since_ms, 1) < kCommitPauseBytesPerMs) {
+    return std::chrono::milliseconds(0);
+  }
+  return std::chrono::milliseconds(
+      std::min(most, kCommitPauseRounds * round_ms));
+}
 
 /**
  * Milliseconds on the steady clock (for snapshot pacing).
@@ -778,18 +816,21 @@ int CteLocateTrampoline(void *ctx, const void *tag_id_p, const char *name,
 }
 
 /**
- * How many WAL shards of each kind (blob, tag) to open. One per worker, and
- * never fewer than the store already has: the worker count changes from
+ * How many WAL shards of each kind (blob, tag) to open. One per worker, or
+ * performance.metadata_log_shards if that is set, and never fewer than the store already has: the worker count changes from
  * run to run (an elastic worker spawned before Create), and a shard left
  * unopened is never truncated, so its records -- older than every later
  * snapshot -- would be replayed on top of it at each restart, bringing
  * back deleted blobs and stale layouts.
  * @param log_path the core's metadata_log_path
  * @param workers the runtime's worker count
+ * @param configured performance.metadata_log_shards (0: one per worker)
  * @return the shard count
  */
 clio::run::u32 WalShardCount(const std::string &log_path,
-                             clio::run::u32 workers) {
+                             clio::run::u32 workers,
+                             clio::run::u32 configured) {
+  if (configured != 0) workers = configured;
   // Test hooks: force the worker-derived count, and (the control) open only
   // that many, as before.
   const std::string forced = ctp::SystemInfo::Getenv("CLIO_TEST_WAL_SHARDS");
@@ -1102,7 +1143,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   if (!config_.performance_.metadata_log_path_.empty()) {
     const clio::run::u32 num_workers =
         WalShardCount(config_.performance_.metadata_log_path_,
-                      CLIO_WORK_ORCHESTRATOR->GetTotalWorkerCount());
+                      CLIO_WORK_ORCHESTRATOR->GetTotalWorkerCount(),
+                      config_.performance_.metadata_log_shards_);
     clio::run::u64 per_worker_capacity = std::max(
         config_.performance_.transaction_log_capacity_bytes_ / num_workers,
         (clio::run::u64)4096);
@@ -8685,6 +8727,7 @@ clio::run::TaskResume Runtime::SyncTag(
   task->blobs_moved_ = 0;
   task->bdevs_synced_ = 0;
   task->containers_ = 1;
+  task->verdict_open_ = 0;
   task->return_code_ = 0;
   auto *liveness_ipc = CLIO_IPC;
   task->liveness_change_ns_ = liveness_ipc->LastLivenessChangeNs();
@@ -8696,6 +8739,8 @@ clio::run::TaskResume Runtime::SyncTag(
     SyncTagTask *t;
     ~LivenessAgeStamp() {
       auto *ipc = CLIO_IPC;
+      // Asked first: a verdict withdrawn in between only costs one more ask.
+      t->verdict_open_ = ipc->DeathVerdictOpen() ? 1 : 0;
       t->liveness_age_ns_ = ipc->LivenessAgeNs();
     }
   } liveness_age_stamp{task.get()};
@@ -8703,6 +8748,9 @@ clio::run::TaskResume Runtime::SyncTag(
     task->deferred_ = 1;  // durability is the write-back cache's job
     CLIO_CO_RETURN;
   }
+  // Every put has written its bytes to the device and its WAL record to the
+  // kernel before it returned: no process can take them along when it dies.
+  if ((task->sync_flags_ & kSyncHandOver) != 0) CLIO_CO_RETURN;
   const TagId tag = task->tag_id_;
   // A commit round: every non-volatile device, then the WAL and a commit
   // record (#1615). Only the tag's own devices used to be synced, but the
@@ -8872,6 +8920,16 @@ clio::run::u64 Runtime::TakeCommitCut(std::vector<CommitShardSeq> *shards) {
   return next_wal_seq_.load() + 1;
 }
 
+void Runtime::EndCommitPauseIfQuiet() {
+  const clio::run::u64 now = SteadyNowMs();
+  const clio::run::u64 bytes = bytes_since_commit_.load();
+  if (commit_seen_bytes_.exchange(bytes) != bytes) {
+    commit_moved_ms_.store(now);
+  } else if (now >= commit_moved_ms_.load() + kCommitQuietMs) {
+    group_commit_.EndPause();
+  }
+}
+
 clio::run::TaskResume Runtime::CommitRound(clio::run::u64 &synced,
                                            clio::run::u32 &rc) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
@@ -8885,6 +8943,7 @@ clio::run::TaskResume Runtime::CommitRound(clio::run::u64 &synced,
       const GroupCommit::Step step = group_commit_.Poll(need, rc, synced);
       if (step == GroupCommit::Step::kDone) break;
       if (step == GroupCommit::Step::kWait) {
+        EndCommitPauseIfQuiet();
         CLIO_CO_AWAIT(clio::run::yield(kCommitWaitPollUs));
         continue;
       }
@@ -8899,9 +8958,16 @@ clio::run::TaskResume Runtime::CommitRound(clio::run::u64 &synced,
       } guard{&group_commit_};
       clio::run::u64 round_synced = 0;
       clio::run::u32 round_rc = 0;
+      const clio::run::u64 start_ms = SteadyNowMs();
+      const clio::run::u64 since_ms =
+          start_ms - commit_started_ms_.exchange(start_ms);
+      const clio::run::u64 bytes = bytes_since_commit_.exchange(0);
       CLIO_CO_AWAIT(RunCommitRound(round_synced, round_rc));
       guard.finished = true;
-      group_commit_.Finish(round_rc, round_synced);
+      commit_moved_ms_.store(SteadyNowMs());
+      group_commit_.Finish(
+          round_rc, round_synced,
+          CommitPause(bytes, since_ms, SteadyNowMs() - start_ms));
     }
   }
   CLIO_CO_RETURN;
@@ -8917,9 +8983,13 @@ clio::run::TaskResume Runtime::RunCommitRound(clio::run::u64 &synced,
   rc = 0;
   synced = 0;
   {
-    // 1. The cut: every record below it is written. 2. The devices: the data
-    // those records name is durable. 3. Allocations (#1466). 4. The WAL
-    // shards, then the cut in the commit file.
+    // 1. The cut: every record below it is written. 2. All at once, so that
+    // the drive can merge the flushes: the devices (the data those records
+    // name, and its allocations, #1466) and the WAL shards. 3. The cut in the
+    // commit file. After a power loss the records no commit covers are
+    // dropped, so none can name data or space that did not become durable.
+    // Shards in the old WAL3 format are never cut: with one open, the WAL
+    // waits for the devices.
     //
     // Held extents (#1605) are released here and nowhere else. A record that
     // drops an extent is final only once a commit record covers it: after a
@@ -8932,24 +9002,22 @@ clio::run::TaskResume Runtime::RunCommitRound(clio::run::u64 &synced,
     extent_hold_.sync_requested_.store(false);
     std::vector<CommitShardSeq> tails;
     const clio::run::u64 cut = TakeCommitCut(&tails);
+    std::shared_ptr<LogSyncs> logs;
+    if (!HasOpenWal3Shard()) logs = StartLogSyncs();
     clio::run::u32 dev_rc = 0;
     CLIO_CO_AWAIT(SyncAllDevices(synced, dev_rc));
-    clio::run::u32 alloc_rc = 0;
-    if (dev_rc == 0) {
-      CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
-    }
-    if (dev_rc != 0 || alloc_rc != 0) {
+    if (dev_rc != 0) {
       // No commit record: the data may not be durable.
       rc = kSyncIoRc;
       extent_hold_.PutBack(plan);
       CLIO_CO_RETURN;
     }
     // The data and allocations below the cut are durable now. Only after
-    // this may a commit record for the cut be written (#1615): it may
-    // overlap the WAL shard fsyncs, never the device sync.
+    // this may a commit record for the cut be written (#1615).
     devices_synced_cut_.store(cut);
+    if (logs == nullptr) logs = StartLogSyncs();
     bool committed = false;
-    CLIO_CO_AWAIT(SyncLogsAndCommit(cut, tails, committed));
+    CLIO_CO_AWAIT(CommitLogs(cut, tails, logs, committed));
     if (!committed) {
       rc = kSyncIoRc;  // #1443
       extent_hold_.PutBack(plan);
@@ -8987,45 +9055,46 @@ bool Runtime::RunCommitSteps() {
   return true;
 }
 
-clio::run::TaskResume Runtime::SyncLogsAndCommit(
-    clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok) {
+std::shared_ptr<Runtime::LogSyncs> Runtime::StartLogSyncs() {
+  auto st = std::make_shared<LogSyncs>();
+  std::vector<TransactionLog *> logs;
+  for (auto &log : blob_txn_logs_) {
+    if (log) logs.push_back(log.get());
+  }
+  for (auto &log : tag_txn_logs_) {
+    if (log) logs.push_back(log.get());
+  }
+  st->left.store(logs.size());
+  for (TransactionLog *log : logs) {
+    sync_pool_.Submit([log, st] {
+      if (!log->Sync()) st->ok.store(false);
+      st->left.fetch_sub(1);
+    });
+  }
+  return st;
+}
+
+clio::run::TaskResume Runtime::CommitLogs(
+    clio::run::u64 cut, const std::vector<CommitShardSeq> &tails,
+    std::shared_ptr<LogSyncs> logs, bool &ok) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
   {
-    // Shared with the pool's calls, which outlive this coroutine if it is
-    // destroyed while waiting.
-    struct State {
-      std::atomic<size_t> left{0};
-      std::atomic<bool> ok{true};
-    };
-    auto st = std::make_shared<State>();
+    ok = false;
     if (devices_synced_cut_.load() < cut) {
       // Never write a commit record whose data sync has not completed.
       HLOG(kError, "commit round: devices not synced through cut {}; no "
            "commit record written", cut);
-      ok = false;
       CLIO_CO_RETURN;
     }
-    std::vector<TransactionLog *> logs;
-    for (auto &log : blob_txn_logs_) {
-      if (log) logs.push_back(log.get());
+    while (logs->left.load() != 0) {
+      CLIO_CO_AWAIT(clio::run::yield(kCommitWaitPollUs));
     }
-    for (auto &log : tag_txn_logs_) {
-      if (log) logs.push_back(log.get());
-    }
-    // All at once: every shard's fsync (one with nothing new returns once
-    // an fsync already running on it has finished) and the commit record,
-    // which names the shard tails it relies on, so a replay rejects it if
-    // a shard lost them.
-    st->left.store(logs.size() + 1);
-    for (TransactionLog *log : logs) {
-      sync_pool_.Submit([log, st] {
-        if (!log->Sync()) st->ok.store(false);
-        st->left.fetch_sub(1);
-      });
-    }
+    if (!logs->ok.load()) CLIO_CO_RETURN;
+    auto st = std::make_shared<LogSyncs>();
+    st->left.store(1);
     CommitLog *commit_log = &commit_log_;
     sync_pool_.Submit([this, commit_log, cut, tails, st] {
       // The steps cover every change below the cut: they come after it.
@@ -11961,6 +12030,9 @@ clio::run::TaskResume Runtime::ModifyExistingData(
       CLIO_CO_RETURN;
     }
   }
+  for (size_t written : expected_write_sizes) {
+    bytes_since_commit_.fetch_add(written, std::memory_order_relaxed);
+  }
   timer.Pause();
   t_co_await_ms += timer.GetMsec();
   timer.Reset();
@@ -12942,9 +13014,11 @@ clio::run::TaskResume Runtime::GetContainedBlobs(
     // Extract input parameters
     TagId tag_id = task->tag_id_;
 
-    // Validate tag exists
-    std::shared_ptr<TagInfo> tag_info_ptr = tag_id_to_info_.get(tag_id);
-    if (tag_info_ptr == nullptr) {
+    // A container can hold blobs of a tag it has no record of: the tag may
+    // have been made on another one only (#1800). What is left of a deleted
+    // tag, or came late, is never listed.
+    if (IsTagGone(tag_id) || (tag_id_to_info_.get(tag_id) == nullptr &&
+                              !BlobIndexHas(tag_id))) {
       task->return_code_ = 1;  // Tag not found
       CLIO_CO_RETURN;
     }

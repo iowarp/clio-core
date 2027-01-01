@@ -44,6 +44,7 @@
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_tasks.h>
+#include <clio_cte/core/known_failures.h>
 #include <clio_cte/core_shm_cache_writethru/core_shm_cache_writethru_client.h>
 
 #include <algorithm>
@@ -495,6 +496,61 @@ TEST_CASE("ShmWtc - a connected PutBlob creates no task",
   // And the flusher carries them down the chain.
   REQUIRE(WaitFlushed(io));
   REQUIRE(CoreRead(tag, "nt", 0, val.size()) == val);
+}
+
+/**
+ * Sync a tag as a client does that keeps track of the failures it reported.
+ * @param io client bound to the cache
+ * @param tag the tag
+ * @param known the client's memory; receives what this sync reports
+ * @return the sync's result
+ */
+static clio::run::u32 SyncKnowing(clio::cte::core::Client &io, const TagId &tag,
+                                  clio::cte::core::KnownFailures *known) {
+  const std::vector<clio::run::u64> ids = known->Of(tag);
+  auto s = io.AsyncSyncTag(tag, clio::run::PoolQuery::Local(), -1, &ids);
+  s.Wait();
+  for (const clio::run::u64 id : s->failures_) known->Add(tag, id);
+  return s->ResultRc();
+}
+
+TEST_CASE("ShmWtc - a loss and an unconfirmed drop are each reported once",
+          "[cte][shm_wtc][sync_rc]") {
+  using clio::cte::core::kDropOwedRc;
+  using clio::cte::core::kFailureNoLoss;
+  using clio::cte::core::kSyncIoRc;
+  WtcFixture fx;
+  CreateMainCache();
+  clio::cte::core::Client io(kPool);
+  Connect(io, kPool);
+  wtc::View *view = TestView(io.CacheKeys());
+  REQUIRE(view != nullptr);
+  const clio::run::u64 loss = (1ull << 48) | 5, owed = kFailureNoLoss | loss;
+
+  // The loss is reported before the drop is owed: it doesn't come again.
+  const TagId a = MakeTag(io, "wtc_loss_first");
+  clio::cte::core::KnownFailures one, two;
+  REQUIRE(SyncKnowing(io, a, &one) == 0);
+  view->SetTagError(a.major_, a.minor_, kSyncIoRc, loss);
+  REQUIRE(SyncKnowing(io, a, &one) == kSyncIoRc);
+  REQUIRE(SyncKnowing(io, a, &one) == 0);
+  view->SetTagError(a.major_, a.minor_, kDropOwedRc, owed + 1);
+  REQUIRE(SyncKnowing(io, a, &one) == kDropOwedRc);
+  REQUIRE(SyncKnowing(io, a, &one) == 0);
+
+  // Nobody has reported the loss yet: it comes first, then the drop.
+  const TagId b = MakeTag(io, "wtc_loss_unreported");
+  view->SetTagError(b.major_, b.minor_, kSyncIoRc, loss + 2);
+  view->SetTagError(b.major_, b.minor_, kDropOwedRc, owed + 3);
+  REQUIRE(SyncKnowing(io, b, &one) == kSyncIoRc);
+  REQUIRE(SyncKnowing(io, b, &one) == kDropOwedRc);
+  REQUIRE(SyncKnowing(io, b, &one) == 0);
+  REQUIRE(SyncKnowing(io, b, &two) == kSyncIoRc);  // each client by itself
+
+  // A loss after a reported drop is news, the drop isn't.
+  view->SetTagError(b.major_, b.minor_, kSyncIoRc, loss + 4);
+  REQUIRE(SyncKnowing(io, b, &one) == kSyncIoRc);
+  REQUIRE(SyncKnowing(io, b, &one) == 0);
 }
 
 TEST_CASE("ShmWtc - without a cache, PutBlob/GetBlob take the task path",
@@ -1675,6 +1731,36 @@ TEST_CASE("ShmWtc - a fill with no room leaves no size behind",
                       &back[0]) == wtc::Status::kMiss);
 }
 
+TEST_CASE("ShmWtc - pages loaded ahead of a stream outlive the ones it read",
+          "[cte][shm_wtc]") {
+  // A stream reads each page in eight pieces while the pages it reaches next
+  // are loaded. The pages it is done with must go first, not the new ones.
+  wtc::View view;
+  FormatPrivateView(view, "stream");
+  constexpr clio::run::u64 kPage = 1 << 20, kPiece = kPage / 8;
+  constexpr int kAhead = 3;
+  const std::string page(kPage, 'p');
+  auto load = [&](int i) {
+    const std::string blob = std::to_string(i);
+    clio::run::u64 gen = 0, epoch = 0;
+    REQUIRE(view.SnapshotGens(1, 1, blob.data(), blob.size(), &gen, &epoch));
+    REQUIRE(view.Fill(1, 1, blob.data(), blob.size(), page.data(),
+                      page.size(), gen, epoch));
+  };
+  for (int i = 0; i < kAhead; ++i) load(i);
+  int misses = 0;
+  std::string back(kPiece, '\0');
+  for (int i = 0; i < 200; ++i) {
+    load(i + kAhead);
+    const std::string blob = std::to_string(i);
+    for (clio::run::u64 off = 0; off < kPage; off += kPiece) {
+      misses += view.TryGet(1, 1, blob.data(), blob.size(), off, kPiece,
+                            &back[0]) != wtc::Status::kOk;
+    }
+  }
+  REQUIRE(misses == 0);
+}
+
 TEST_CASE("ShmWtc - a device out of space is ENOSPC, not an I/O error",
           "[cte][shm_wtc][nospace]") {
   // A full persistent device (a DAOS pool with no room left) used to fail
@@ -2059,7 +2145,19 @@ TEST_CASE("ShmWtc - stress: leased extents stay exact under concurrent puts, "
   for (int t = 0; t < kStressThreads; ++t) {
     ths.emplace_back(StressThread, std::ref(sh), t, seed, &models[t]);
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  // Meanwhile a mount comes and goes, mapping the extents in the background:
+  // that must change no byte, and Detach must end it at any point.
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  const clio::cte::core::ShmCacheKeys keys = io.CacheKeys();
+  for (int i = 0; std::chrono::steady_clock::now() < end; ++i) {
+    wtc::View mount;
+    REQUIRE(mount.Attach(wtc::SegmentName(keys.runtime_pid_, pool),
+                         keys.root_off_));
+    mount.StartPrefault();
+    mount.StartPrefault();  // a second call changes nothing
+    std::this_thread::sleep_for(std::chrono::microseconds(i % 5 * 500));
+  }
   sh.stop_.store(true);
   for (auto &th : ths) th.join();
   REQUIRE(WaitFlushed(io));

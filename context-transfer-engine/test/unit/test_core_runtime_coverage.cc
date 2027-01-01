@@ -584,6 +584,36 @@ TEST_CASE("Runtime - GetContainedBlobs Success", "[runtime][blob]") {
   INFO("GetContainedBlobs returned " << blobs_task->blob_names_.size() << " blobs");
 }
 
+TEST_CASE("Runtime - GetContainedBlobs Unknown Tag", "[runtime][blob]") {
+  // A container can hold blobs of a tag that was only ever made on another
+  // one. They have to be listed all the same (#1800).
+  RuntimeCoverageFixture fixture;
+  fixture.SetupTarget();
+  auto *client = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  const clio::cte::core::TagId tag(0x3FFFFFFEu, 77u);
+  const auto local = clio::run::PoolQuery::Local();
+
+  auto none = client->AsyncGetContainedBlobs(tag, local);
+  none.Wait();
+  REQUIRE(none->GetReturnCode() == 1);
+
+  auto data = fixture.CreateTestData(fixture.kTestDataSize);
+  ctp::ipc::FullPtr<char> shm = ipc->AllocateBuffer(data.size());
+  memcpy(shm.ptr_, data.data(), data.size());
+  ctp::ipc::ShmPtr<> ref(shm.shm_);
+  auto put = client->AsyncPutBlob(tag, "b", 0, data.size(), ref, 1.0f);
+  put.Wait();
+  REQUIRE(put->GetReturnCode() == 0);
+  ipc->FreeBuffer(shm);
+
+  auto one = client->AsyncGetContainedBlobs(tag, local);
+  one.Wait();
+  REQUIRE(one->GetReturnCode() == 0);
+  REQUIRE(one->blob_names_.size() == 1);
+  REQUIRE(one->blob_names_[0] == "b");
+}
+
 TEST_CASE("Runtime - GetContainedBlobs Empty Tag", "[runtime][blob]") {
   RuntimeCoverageFixture fixture;
   fixture.SetupTarget();

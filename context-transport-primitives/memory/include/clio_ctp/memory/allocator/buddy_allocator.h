@@ -190,6 +190,10 @@ class _BuddyAllocator : public Allocator {
   static constexpr size_t kMaxSmallPages = kSmallLog2 - kMinLog2 + 1; /**< 5 to 14 = 10 lists */
   static constexpr size_t kMaxLargePages = kMaxLog2 - kSmallLog2;     /**< 15 to 20 = 6 lists */
 
+  /** Pages of a mixed-size list looked at before a larger page is split */
+  static constexpr size_t kQuickSearch = 32;
+  static constexpr size_t kNoSearchLimit = ~static_cast<size_t>(0);
+
   static constexpr size_t kSmallArenaSize = 65536; /**< 64KB arena size */
   static constexpr size_t kSmallArenaPages = 128;  /**< Max pages in small arena */
 
@@ -690,50 +694,75 @@ class _BuddyAllocator : public Allocator {
   }
 
   /**
-   * Allocate large memory (>16KB) using round-down sizing with best-fit
+   * Allocate large memory (>16KB). A size class holds pages both smaller and
+   * larger than the request, and requests of mixed sizes leave ever more that
+   * are just too small. Walking them all, under the lock, made every
+   * allocation slower than the one before; so only the first few are looked
+   * at, then a page of a larger class is split (any of those fits), then the
+   * heap grows. The rest of the class is searched only before giving up.
+   * @param size the request, aligned
+   * @return the allocation, or null if nothing fits
    */
   CTP_CROSS_FUN OffsetPtr<> AllocateLarge(size_t size) {
-    size_t total_size = size + sizeof(PageT);
-    size_t list_idx = GetLargePageListIndexForAlloc(size);
+    const size_t total_size = size + sizeof(PageT);
+    const size_t list_idx = GetLargePageListIndexForAlloc(size);
+    // The last class has no larger one to split.
+    const bool last = list_idx + 1 == kMaxLargePages;
 
-    for (size_t i = list_idx; i < kMaxLargePages; ++i) {
-      size_t found_offset = FindFirstFit(i, total_size);
-      if (found_offset != 0) {
-        PageT *page = OffsetToPage(found_offset);
-        size_t page_data_size = page->GetSize();
-        size_t page_total_size = page_data_size + sizeof(PageT);
-
-        if (page_total_size > total_size &&
-            (page_total_size - total_size) >= sizeof(PageT) + kMinSize) {
-          AddRemainderToFreeList(found_offset + total_size,
-                                page_total_size - total_size);
-          return FinalizeAllocation(found_offset, size);
-        }
-        // Remainder too small to form a valid page (data < kMinSize) — keep
-        // full page size to avoid both losing the tail bytes AND handing out
-        // an undersized page that the caller would overflow (#680).
-        return FinalizeAllocation(found_offset, page_data_size);
-      }
+    size_t found = FindFirstFit(list_idx, total_size,
+                                last ? kNoSearchLimit : kQuickSearch);
+    for (size_t i = list_idx + 1; found == 0 && i < kMaxLargePages; ++i) {
+      found = FindFirstFit(i, total_size);
     }
+    if (found != 0) return TakeLargePage(found, size);
 
-    size_t heap_offset = big_heap_.Allocate(total_size);
+    const size_t heap_offset = big_heap_.Allocate(total_size);
     if (heap_offset != 0) {
       return FinalizeAllocation(heap_offset, size);
     }
-    return OffsetPtr<>::GetNull();
+    if (!last) found = FindFirstFit(list_idx, total_size);
+    return found != 0 ? TakeLargePage(found, size) : OffsetPtr<>::GetNull();
   }
 
   /**
-   * Find the first fit in a large page free list
+   * Allocate from a page taken off its free list; what the request leaves of
+   * it becomes a free page.
+   * @param page_offset the page, at least as large as the request
+   * @param size the request
+   * @return the allocation
    */
-  CTP_CROSS_FUN size_t FindFirstFit(size_t list_idx, size_t required_size) {
+  CTP_CROSS_FUN OffsetPtr<> TakeLargePage(size_t page_offset, size_t size) {
+    const size_t total_size = size + sizeof(PageT);
+    const size_t page_data_size = OffsetToPage(page_offset)->GetSize();
+    const size_t page_total_size = page_data_size + sizeof(PageT);
+    if (page_total_size > total_size &&
+        (page_total_size - total_size) >= sizeof(PageT) + kMinSize) {
+      AddRemainderToFreeList(page_offset + total_size,
+                             page_total_size - total_size);
+      return FinalizeAllocation(page_offset, size);
+    }
+    // Remainder too small to form a valid page (data < kMinSize) — keep
+    // full page size to avoid both losing the tail bytes AND handing out
+    // an undersized page that the caller would overflow (#680).
+    return FinalizeAllocation(page_offset, page_data_size);
+  }
+
+  /**
+   * Take the first page that fits off a large page free list.
+   * @param list_idx the list
+   * @param required_size bytes needed, header included
+   * @param limit how many pages to look at
+   * @return the page's offset, or 0 if none of them fits
+   */
+  CTP_CROSS_FUN size_t FindFirstFit(size_t list_idx, size_t required_size,
+                                    size_t limit = kNoSearchLimit) {
     if (large_pages_[list_idx].empty()) {
       return 0;
     }
 
     if constexpr (MODE == MemMode::kPrivate) {
       for (auto it = large_pages_[list_idx].begin();
-           it != large_pages_[list_idx].end(); ++it) {
+           limit != 0 && it != large_pages_[list_idx].end(); ++it, --limit) {
         PageT *page = it.Get();
         size_t page_total_size = page->GetSize() + sizeof(PageT);
         if (page_total_size >= required_size) {
@@ -744,7 +773,7 @@ class _BuddyAllocator : public Allocator {
       }
     } else {
       for (auto it = large_pages_[list_idx].begin(this);
-           it != large_pages_[list_idx].end(); ++it) {
+           limit != 0 && it != large_pages_[list_idx].end(); ++it, --limit) {
         ctp::ipc::FullPtr<PageT> free_page(this, it.GetCurrent().load());
         size_t page_total_size = free_page.ptr_->GetSize() + sizeof(PageT);
         if (page_total_size >= required_size) {
@@ -771,7 +800,10 @@ class _BuddyAllocator : public Allocator {
       return true;
     }
 
-    for (size_t list_idx = 0; list_idx < kMaxLargePages; ++list_idx) {
+    // No page of a smaller class can hold an arena.
+    for (size_t list_idx =
+             GetLargePageListIndexForAlloc(arena_size - sizeof(PageT));
+         list_idx < kMaxLargePages; ++list_idx) {
       size_t offset = FindFirstFit(list_idx, arena_size);
       if (offset != 0) {
         PageT *page = OffsetToPage(offset);

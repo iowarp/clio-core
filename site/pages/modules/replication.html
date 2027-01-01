@@ -131,6 +131,9 @@ owner returns.</p>
   empty at its next start and says in its log that copies on other nodes may be
   outdated from any earlier outage followed by a restart. So upgrade while all
   nodes are up.</dd>
+  <dd>A second file, ending in <code>.missed</code>, lists the blobs whose
+  copy on another node missed a write or a delete. Such a copy is not read
+  until the sweep has brought it up to date.</dd>
   <dt>stand_in_needs_mark</dt>
   <dd>Default <code>true</code>, effective with three or more nodes: a node
   changes blobs of one that is down only once a third node has noted that on
@@ -304,7 +307,8 @@ it.</p>
   marked dead, which takes about 30 seconds.</li>
   <li>Without <code>handoff_log_path</code> and without a
   <code>metadata_log_path</code> of the core pool, a stand-in that restarts
-  before the owner returns forgets what it must hand back.</li>
+  before the owner returns forgets what it must hand back, and an owner that
+  restarts forgets which remote copies missed a change.</li>
   <li>Re-caching a primary from a replica and populating node-local copies
   are best-effort. A failed chunk leaves a prefix or abandons the copy and
   does not fail the read.</li>
@@ -313,10 +317,9 @@ it.</p>
 <h2>How it is tested</h2>
 <ul>
   <li><code>context-transfer-engine/test/unit</code>: test_blob_replicas
-  (core replica mechanism plus the module's policy verbs),
+  (core replica mechanism plus the module's policy verbs) and
   test_interposer_stack (compressor over replication over core, drop and
-  heal end to end) and test_cache_stack (cache, compressor, replication,
-  core).</li>
+  heal end to end).</li>
   <li><code>context-transfer-engine/test/integration/replication_persist</code>:
   50 blobs written with a RAM primary and a disk replica, runtime
   rebooted, disk replicas verified while the RAM primaries are gone. No

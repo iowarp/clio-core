@@ -481,7 +481,7 @@ phase 2 lands, not off.
   pool_name: clio_cte_core_shm_cache_writethru
   pool_query: local
   pool_id: "568.0"
-  next_pool_id: "563.0"        # existing cache chimod
+  next_pool_id: "567.0"        # the write-back cache
   capacity: 256M               # segment bytes (buffers + tables + log)
   log_depth: 65536             # DirtyRange entries
   flush_batch_bytes: 16M       # max payload per MultiPutBlob
@@ -495,7 +495,8 @@ phase 2 lands, not off.
   max_sharer_entries: 65536    # blobs homed here that other nodes cache
   nospace_wait_ms: 250         # a put refused for room waits this long for
                                # earlier ranges to flush, then writes around
-  inval_timeout_ms: 30000      # stop waiting on a silent sharer
+  drop_wait_ms: 30000          # a node that doesn't confirm within this that
+                               # it dropped its copies makes the change fail
 ```
 
 On by default once phase 2 lands (it replaces the client deferred-put

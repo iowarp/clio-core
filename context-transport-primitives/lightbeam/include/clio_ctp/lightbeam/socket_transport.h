@@ -74,13 +74,12 @@ class SocketTransport : public Transport {
     if (mode == TransportMode::kClient) {
       // Client mode: connect. All socket-API use lives in
       // socket_{win,posix}.cc so this header pulls no platform socket headers.
-      fd_ = sock::Connect(addr_, port_, protocol_);
-      if (fd_ == sock::kInvalidSocket) {
+      sock::ConnectError err;
+      if (!EnsureConnected(&err)) {
         throw std::runtime_error(
             "SocketTransport: failed to connect to " + addr_ + ":" +
-            std::to_string(port_));
+            std::to_string(port_) + ": " + err.ToString());
       }
-      sock::SetNonBlocking(fd_, true);
       HLOG(kDebug, "SocketTransport(client) connected to {}:{}", addr_, port_);
     } else {
       // Server mode: bind + listen (socket-API use lives in the .cc).
@@ -173,10 +172,15 @@ class SocketTransport : public Transport {
 
   template <typename MetaT>
   int Send(MetaT& meta, const LbmContext& ctx = LbmContext()) {
-    // Determine which fd to send on
+    // Determine which fd to send on. A client sends under send_mu_: one
+    // message's writes must not interleave with another thread's, and a
+    // redial replaces fd_.
+    std::unique_lock<std::mutex> send_lock;
     sock::socket_t send_fd;
     std::shared_ptr<Conn> conn;  // keeps send_fd open during the send
     if (IsClient()) {
+      send_lock = std::unique_lock<std::mutex>(send_mu_);
+      if (!EnsureConnected()) return ECONNREFUSED;
       send_fd = fd_;
     } else {
       // Server mode: use client_info_.fd_ set by Recv
@@ -227,19 +231,40 @@ class SocketTransport : public Transport {
     // 3. Single writev syscall
     ssize_t sent = sock::SendV(send_fd, iov.data(), idx);
     if (sent < 0) {
+      int err = sock::GetError();
       HLOG(kError, "SocketTransport::Send - writev failed: {}", sock::GetErrorString());
-      return sock::GetError();
+      if (err == 0) err = EIO;
+      // The stream may now hold part of this message, so the connection
+      // cannot carry another one. A client drops it and redials on its next
+      // Send (ZeroMQ reconnects a DEALER the same way); without this a peer
+      // that restarted stayed unreachable for the life of the connection.
+      if (IsClient()) DropConnection();
+      return err;
     }
     return 0;
   }
 
   /**
-   * Block up to timeout_ms until the client socket is readable (data, EOF or
-   * error). Server mode returns 0 at once: it waits through its EventManager.
+   * Block up to timeout_ms until there is something to receive: data, EOF or
+   * an error, or, in server mode, a new connection. The receiving thread's:
+   * a loop around Recv without this never sleeps, and the kernel then takes
+   * its core away for milliseconds, also halfway through a message.
+   * @param timeout_ms longest wait
+   * @return >0 if there may be something, else 0 or -1
    */
   int PollRecv(int timeout_ms) {
-    if (!IsClient() || fd_ == sock::kInvalidSocket) return 0;
-    return sock::PollRead(fd_, timeout_ms);
+    if (IsClient()) {
+      if (fd_ == sock::kInvalidSocket) return 0;
+      return sock::PollRead(fd_, timeout_ms);
+    }
+    std::vector<sock::socket_t> fds;
+    fds.reserve(conns_.size() + 1);
+    fds.push_back(listen_fd_);
+    for (const auto &conn : conns_) fds.push_back(conn->fd_);
+    return sock::PollReadMulti(fds.data(), static_cast<int>(fds.size()),
+                               timeout_ms) >= 0
+               ? 1
+               : 0;
   }
 
   /** Unified Recv: accept, iterate events, recv metadata + bulks */
@@ -247,6 +272,11 @@ class SocketTransport : public Transport {
   ClientInfo Recv(MetaT& meta, const LbmContext& ctx = LbmContext()) {
     ClientInfo info;
     if (IsClient()) {
+      if (fd_ == sock::kInvalidSocket) {
+        // Dropped after a failed send; the next Send redials.
+        info.rc = EAGAIN;
+        return info;
+      }
       if (em_) {
         auto it = std::find_if(fired_events_.begin(), fired_events_.end(),
             [this](const EventInfo &e) { return e.trigger_.fd_ == fd_; });
@@ -254,8 +284,13 @@ class SocketTransport : public Transport {
           fired_events_.erase(it);
         }
       }
-      info.rc = RecvAll(fd_, meta, ctx);
       info.fd_ = fd_;
+      if (cut_) {
+        info.rc = -1;  // what comes next is the rest of that message
+        return info;
+      }
+      info.rc = RecvAll(fd_, meta, ctx);
+      cut_ = meta.client_info_.cut_;
       return info;
     }
 
@@ -272,9 +307,11 @@ class SocketTransport : public Transport {
           it = fired_events_.erase(it);
           continue;
         }
-        if (info.rc != 0) {
+        if (info.rc != 0 || meta.client_info_.cut_) {
           DropConn(fd);
-          return info;
+        } else {
+          // To the back: the other connections' messages come first.
+          std::rotate(it, it + 1, fired_events_.end());
         }
         return info;
       }
@@ -282,16 +319,18 @@ class SocketTransport : public Transport {
       // is exhausted (data may be on sockets that epoll hasn't re-armed yet)
     }
 
-    // Poll all client fds directly
-    for (size_t i = 0; i < conns_.size(); ++i) {
+    // Poll all client fds directly, one message from each in turn: starting
+    // at the first every time, a busy peer would starve those after it.
+    const size_t n = conns_.size();
+    const size_t start = n == 0 ? 0 : next_conn_ % n;
+    for (size_t k = 0; k < n; ++k) {
+      const size_t i = (start + k) % n;
       sock::socket_t fd = conns_[i]->fd_;
       info.rc = RecvAll(fd, meta, ctx);
       info.fd_ = fd;
       if (info.rc == EAGAIN) continue;
-      if (info.rc != 0) {
-        DropConn(fd);
-        return info;
-      }
+      next_conn_ = i + 1;
+      if (info.rc != 0 || meta.client_info_.cut_) DropConn(fd);
       return info;
     }
     info.rc = EAGAIN;
@@ -299,12 +338,52 @@ class SocketTransport : public Transport {
   }
 
  private:
+  /** Longest a client dial may block the calling thread (ms). A dead or
+   *  partitioned host never answers the handshake; an unbounded connect()
+   *  there stalled the dialing net worker for minutes. */
+  static constexpr int kDialTimeoutMs = 2000;
+
+  /**
+   * Client mode: make sure fd_ holds a live connection, dialing if it was
+   * dropped or the peer closed it.
+   * @param err receives why a TCP dial failed (may be null)
+   * @return true if fd_ is connected.
+   */
+  bool EnsureConnected(sock::ConnectError *err = nullptr) {
+    // A peer that restarted reset this connection; the kernel would still
+    // accept the next write and lose it, so check before sending.
+    if (fd_ != sock::kInvalidSocket && sock::PeerClosed(fd_)) DropConnection();
+    if (fd_ != sock::kInvalidSocket) return true;
+    if (protocol_ == "ipc") {
+      fd_ = sock::Connect(addr_, port_, protocol_);
+    } else {
+      fd_ = sock::ConnectTimed(addr_, port_, kDialTimeoutMs, err);
+      if (fd_ != sock::kInvalidSocket) sock::SetSendBuf(fd_, 4 * 1024 * 1024);
+    }
+    if (fd_ == sock::kInvalidSocket) return false;
+    sock::SetNonBlocking(fd_, true);
+    if (em_) em_->AddEvent(fd_, kDefaultReadEvent, &fired_action_);
+    return true;
+  }
+
+  /** Client mode: close the connection after a failed send; the next Send
+   *  dials a new one. */
+  void DropConnection() {
+    if (fd_ == sock::kInvalidSocket) return;
+    if (em_) em_->RemoveEvent(fd_);
+    RemoveFiredEvent(fd_);
+    sock::Close(fd_);
+    fd_ = sock::kInvalidSocket;
+    cut_ = false;  // the next connection starts at a message boundary
+  }
+
   /** Recv metadata + bulks on a specific fd */
   template <typename MetaT>
   int RecvAll(sock::socket_t fd, MetaT& meta, const LbmContext& ctx) {
     int rc = RecvMetadata(fd, meta, ctx);
     if (rc != 0) return rc;
     meta.client_info_.fd_ = fd;
+    if (meta.client_info_.cut_) return 0;  // Recv() gives up the connection
     // Set up recv entries from send descriptors
     for (const auto& send_bulk : meta.send) {
       Bulk recv_bulk;
@@ -329,7 +408,10 @@ class SocketTransport : public Transport {
     uint32_t meta_len = sock::NetToHost32(net_len);
     // Recv straight into the deserialize buffer — no string intermediate.
     std::vector<char> meta_buf(meta_len);
-    rc = sock::RecvExact(fd, meta_buf.data(), meta_len);
+    do {
+      rc = sock::RecvExact(fd, meta_buf.data(), meta_len);
+      // The length came alone: the rest of the frame is on its way.
+    } while (rc == EAGAIN && sock::AwaitRest(fd));
     if (rc != 0) return -1;
 
     try {
@@ -375,7 +457,7 @@ class SocketTransport : public Transport {
       while (true) {
         rc = sock::RecvExact(fd, buf, meta.recv[i].size);
         if (rc != EAGAIN) break;
-        if (sock::PollRead(fd, 1000) <= 0) {
+        if (!sock::AwaitRest(fd)) {
           rc = -1;
           break;
         }
@@ -475,9 +557,13 @@ class SocketTransport : public Transport {
   std::string addr_;
   std::string protocol_;
   int port_;
-  sock::socket_t fd_;           // Client mode: connected socket
+  bool cut_ = false;  ///< client: a message was left unread halfway
+  sock::socket_t fd_;           // Client mode: connected socket (or invalid
+                                // after a failed send, until the redial)
+  std::mutex send_mu_;          // Client mode: serializes Send and redial
   sock::socket_t listen_fd_;    // Server mode: listening socket
   std::vector<std::shared_ptr<Conn>> conns_;  // Server mode: accepted clients.
+  size_t next_conn_ = 0;  ///< Server mode: the connection Recv tries first.
                                               // The receiving thread's; others
                                               // read it under conns_mu_
   std::mutex conns_mu_;

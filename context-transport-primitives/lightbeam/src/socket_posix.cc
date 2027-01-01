@@ -42,6 +42,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 // Linux suppresses SIGPIPE per-write via this send() flag; macOS/BSD lack it
 // and use the SO_NOSIGPIPE socket option (see SetNoSigPipe) instead, so define
@@ -186,7 +187,7 @@ int RecvExact(socket_t fd, char* buf, size_t len) {
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
         if (received == 0) return EAGAIN;
-        if (PollRead(fd, 1000) <= 0) return -1;
+        if (!AwaitRest(fd)) return -1;
         continue;
       }
       return -1;
@@ -207,18 +208,29 @@ int PollRead(socket_t fd, int timeout_ms) {
   return ::poll(&pfd, 1, timeout_ms);
 }
 
+bool PeerClosed(socket_t fd) {
+  char c;
+  ssize_t n;
+  do {
+    n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  if (n == 0) return true;
+  if (n < 0) return errno != EAGAIN && errno != EWOULDBLOCK;
+  return false;
+}
+
 int PollReadMulti(const socket_t* fds, int count, int timeout_ms) {
-  struct pollfd pfds[128];
-  int n = count < 128 ? count : 128;
+  const int n = count;
+  std::vector<struct pollfd> pfds(static_cast<size_t>(n));
   for (int i = 0; i < n; ++i) {
     pfds[i].fd = fds[i];
     pfds[i].events = POLLIN;
     pfds[i].revents = 0;
   }
-  int rc = ::poll(pfds, n, timeout_ms);
+  int rc = ::poll(pfds.data(), n, timeout_ms);
   if (rc <= 0) return -1;
   for (int i = 0; i < n; ++i) {
-    if (pfds[i].revents & POLLIN) {
+    if (pfds[i].revents != 0) {
       return i;
     }
   }

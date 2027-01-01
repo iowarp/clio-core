@@ -83,6 +83,10 @@ struct ClientInfo {
   int fd_ = -1;             // Socket fd (SocketTransport server mode)
 #if !CTP_IS_GPU
   std::string identity_;    // ZMQ identity (ZeroMqTransport server mode)
+  /** Set by the metadata while it is read: it stopped early, so nobody knows
+   *  how much of the message is left. The transport discards the rest. */
+  bool cut_ = false;
+  std::string peer_;        // Network address of the sender, only if cut_
 #endif
 };
 

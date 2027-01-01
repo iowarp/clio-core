@@ -122,6 +122,7 @@ class FakeDataverse {
   std::atomic<int> expire_s3{0};         ///< next N storage requests: 403
   std::atomic<int> expire_data{0};       ///< next N storage data GETs: 403
   std::atomic<int> resolves{0};          ///< access API requests
+  std::atomic<int> browser_checks{0};  ///< requests to /web/check/
   std::atomic<int> api_without_key{0};   ///< API requests lacking the key
   std::atomic<int> storage_with_key{0};  ///< storage requests carrying it
   std::string want_key;
@@ -293,6 +294,12 @@ class FakeDataverse {
         ServeBytes(fd, body, range, norange.count(id) == 0, head);
       }
     } else if (path.compare(0, 5, "/web/") == 0) {
+      if (path.compare(0, 11, "/web/check/") == 0) {
+        ++browser_checks;
+        Reply(fd, "403 Forbidden", "cf-mitigated: challenge\r\n", "");
+        ::close(fd);
+        return;
+      }
       const int64_t id = std::atoll(path.c_str() + 5);
       std::string body;
       bool found;

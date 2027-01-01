@@ -378,7 +378,7 @@ if [ "$DO_CTEST" = true ]; then
         # Generate CTest dashboard script for CDash submission
         cat > "${BUILD_DIR}/cdash_coverage.cmake" << EOFCMAKE
 set(CTEST_SITE "${SITE_NAME}")
-set(CTEST_BUILD_NAME "coverage")
+set(CTEST_BUILD_NAME "${CDASH_BUILD_NAME_PREFIX:-}coverage")
 set(CTEST_SOURCE_DIRECTORY "${REPO_ROOT}")
 set(CTEST_BINARY_DIRECTORY "${BUILD_DIR}")
 set(CTEST_DROP_METHOD "https")
@@ -557,12 +557,32 @@ else
     LCOV_IGNORE_OPTS=(--ignore-errors source,graph,gcov)
 fi
 
-lcov --capture \
-     --directory . \
-     --output-file coverage_combined.info \
-     "${LCOV_RC_OPTS[@]}" \
-     "${LCOV_IGNORE_OPTS[@]}" \
-     2>&1 | tee /tmp/lcov_capture.log | grep -E "Found [0-9]+ data files|Finished|Reading" || true
+capture_coverage() {
+    lcov --capture \
+         --directory . \
+         --output-file coverage_combined.info \
+         "${LCOV_RC_OPTS[@]}" \
+         "${LCOV_IGNORE_OPTS[@]}" \
+         2>&1 | tee /tmp/lcov_capture.log | grep -E "Found [0-9]+ data files|Finished|Reading" || true
+}
+capture_coverage
+
+# lcov 1.x still aborts the whole capture ("expected TraceFile") on a .gcda
+# gcov reports as corrupted -- a process killed while flushing its counters
+# at exit, e.g. a FUSE daemon torn down by its test. Drop those files and
+# capture once more, as the ignore list above intends.
+if [ ! -s coverage_combined.info ]; then
+    mapfile -t BAD_GCDA < <(grep -oE '[^ ]+\.gcda:corrupted' /tmp/lcov_capture.log \
+                              | sed 's/:corrupted$//' | sort -u)
+    if [ "${#BAD_GCDA[@]}" -gt 0 ]; then
+        for f in "${BAD_GCDA[@]}"; do
+            print_warning "Dropping corrupted coverage counters: $f"
+            rm -f "$f"
+        done
+        rm -f coverage_combined.info
+        capture_coverage
+    fi
+fi
 
 if [ ! -f coverage_combined.info ] || [ ! -s coverage_combined.info ]; then
     print_error "Failed to generate coverage data"

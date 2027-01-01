@@ -84,13 +84,14 @@ class Store {
    * What is admitted but not yet written is not in the core's count, so it is
    * taken off here.
    * @param written Admitted() when everything admitted until then had been
-   *        applied and was about to be written back; it is written now
+   *        applied and was about to be written back; the core holds it now
+   *        (it need not be durable)
    * @return true if the store is not full (any more)
    */
   bool CheckRoom(clio::run::u64 written);
   /** @return bytes admitted since the store was opened */
   clio::run::u64 Admitted() const {
-    return admitted_.load(std::memory_order_relaxed);
+    return admitted_.load(std::memory_order_acquire);
   }
   /**
    * Whether half of what the last CheckRoom allowed is used up, so that a
@@ -100,6 +101,13 @@ class Store {
   bool RoomLow() {
     if (Admitted() < admit_low_.load(std::memory_order_relaxed)) return false;
     return !low_told_.exchange(true, std::memory_order_relaxed);
+  }
+  /** @return whether the last CheckRoom found plenty: a new count is all that
+   *  RoomLow() then asks for, and nothing has to be freed soon */
+  bool Roomy() const;
+  /** @return the bytes the last CheckRoom allowed on top of what it counted */
+  clio::run::u64 Granted() const {
+    return granted_.load(std::memory_order_relaxed);
   }
   /**
    * Take room for a change that makes the store grow. A change of the
@@ -111,7 +119,7 @@ class Store {
   bool Admit(clio::run::u64 bytes) {
     if (Full()) return false;
     const clio::run::u64 end =
-        admitted_.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        admitted_.fetch_add(bytes, std::memory_order_acq_rel) + bytes;
     if (end <= admit_limit_.load(std::memory_order_relaxed)) return true;
     admitted_.fetch_sub(bytes, std::memory_order_relaxed);
     return false;
@@ -202,8 +210,18 @@ class Store {
    */
   void DeleteItems(u64 ino, const std::vector<u64> &dir_blocks);
 
-  /** @return 0, or an errno when the metadata tag did not sync */
-  int SyncMeta();
+  /**
+   * Make the items and superblocks written so far outlive every process.
+   * @param flush also flush the drives; without, AllFlushed() is false until
+   *        a later sync did
+   * @return 0, or an errno when the metadata tag did not sync
+   */
+  int SyncMeta(bool flush = true);
+
+  /** @return whether every SyncMeta(false) so far was followed by a sync that
+   *  flushed the drives, whichever tag it was for (a commit round of the core
+   *  covers everything written before it) */
+  bool AllFlushed() const { return flushed_.load() >= handed_.load(); }
 
   /**
    * Have the core write a metadata snapshot now (one-shot FlushMetadata):
@@ -259,8 +277,12 @@ class Store {
    */
   int SyncIsDeferred(u32 *deferred);
 
-  /** @return 0, or an errno when the journal tag did not sync */
-  int SyncJournal();
+  /**
+   * Make the journal chunks put so far outlive this daemon and the runtime.
+   * @param flush also flush the drives, so they outlive a power loss
+   * @return 0, or an errno when the journal tag did not sync
+   */
+  int SyncJournal(bool flush);
 
   // ---- superblock: two slots, the larger valid generation is current ----
 
@@ -321,6 +343,14 @@ class Store {
    * @return 0 or EIO
    */
   int GetPage(u64 ino, u64 page, u64 off, u64 n, char *dst);
+
+  /**
+   * Ask the cache below to load a page soon. Nothing waits for it, and
+   * nothing depends on it.
+   * @param ino the file
+   * @param page the page number
+   */
+  void PrefetchPage(u64 ino, u64 page);
 
   /**
    * Zero the bytes of a page from `off` to its end (a no-op for a hole).
@@ -485,6 +515,7 @@ class Store {
   std::atomic<clio::run::u64> admit_limit_{0};  ///< admitted_ may reach this
   std::atomic<clio::run::u64> admit_low_{0};    ///< RoomLow() from here on
   std::atomic<bool> low_told_{false};           ///< RoomLow() said so already
+  std::atomic<clio::run::u64> granted_{0};  ///< what the last CheckRoom allowed
 
   /**
    * The slow half of GetPage, after a GetBlob refused the range (rc 1): a
@@ -501,9 +532,12 @@ class Store {
   /**
    * Sync a tag.
    * @param tag the tag
+   * @param flags more sync flags (kSyncHandOver)
    * @return 0 or an errno
    */
-  int SyncTag(const clio::cte::core::TagId &tag);
+  int SyncTag(const clio::cte::core::TagId &tag, u32 flags = 0);
+  std::atomic<u64> handed_{0};   ///< SyncMeta(false) calls that succeeded
+  std::atomic<u64> flushed_{0};  ///< as many of them are on the drives
 
   /**
    * Delete a set of blobs: a few in parallel single deletes (each orders

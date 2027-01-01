@@ -90,7 +90,9 @@ compose:
   4 KiB block.</dd>
   <dt>growth_unit</dt>
   <dd>File devices only. How far the backing file grows, and reserves disk,
-  at a time. Default <code>1GB</code>.</dd>
+  at a time. Default <code>1GB</code>. Each step pauses all writes to the file
+  for a moment, so a file that keeps growing takes larger steps: about half its
+  size, at most 16 units and a quarter of the free disk.</dd>
   <dt>populate_unit</dt>
   <dd>RAM devices only. How many bytes of the shared mapping are pre-faulted
   when an allocation crosses the populated watermark. Default
@@ -160,7 +162,10 @@ read blob payloads without a round trip. Pages are faulted in one
 memory tracks the allocation high-water mark rather than the declared
 capacity. The environment variable <code>CLIO_PREFAULT</code> pre-faults a
 prefix at creation instead (<code>0</code> for the whole mapping, or a size
-string). Contents are lost on restart.</p>
+string). On a node without a GPU, helper threads populate ahead of the
+allocations; <code>CLIO_POPULATE_AHEAD</code> (size string, default eight
+<code>populate_unit</code>s) sets how far, and <code>0</code> turns them off.
+Contents are lost on restart.</p>
 <h3>pinned and hbm</h3>
 <p><code>pinned</code> allocates page-locked host memory through the GPU API
 so device transfers can run asynchronously; it is not shared-memory backed.
@@ -187,6 +192,17 @@ Behaviors worth knowing:</p>
   <li>Writes of at least 64 KiB whose offset and length are aligned are
   bounced through an aligned buffer so they can reach the direct-I/O file
   descriptor.</li>
+  <li><code>CLIO_BDEV_AIO</code> in the runtime's environment overrides the
+  choice: <code>io_uring</code>, <code>libaio</code>, <code>posix</code>, or
+  <code>default</code>. On Linux 5.15 a worker has been seen to block forever
+  inside the kernel's io_uring submit call, twice in several hundred benchmark
+  runs; nothing but a reboot ends that process.</li>
+  <li>With io_uring, writes of at most 16 KiB go into the page cache in the
+  worker's own call instead of through a submission. The environment variable
+  <code>CLIO_BDEV_WRITE_NOW</code> (size string) sets the limit, and
+  <code>0</code> turns this off. When such a write takes longer than 2 ms, the
+  next 100 ms of writes are submitted instead, so other tasks on the worker do
+  not wait.</li>
   <li>The transport records the identity of the file it opened. If the path
   later names a different file, reopen attempts fail instead of silently
   creating an empty file.</li>

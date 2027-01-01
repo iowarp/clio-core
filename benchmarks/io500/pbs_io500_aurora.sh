@@ -64,8 +64,8 @@
 #           SHM_MD_ONLY, SHM_CAP size it). WB_FILL_PCT (unset = the module's
 #           80) is the write-back cache's flush_fill_pct. WB_FLUSH_MS is the write-back
 #           flush period.
-#   legacy: one core holding every tier under the node-local clio_cte_cache
-#           (CACHE, CACHE_MD_ONLY), as before the cache split.
+#   legacy: one core holding every tier and no cache module, as before the
+#           cache split.
 # PFIND_HASH (unset/0 = off): 1 adds
 # pfind-parallelize-single-dir-access-using-hashing = TRUE to io500.ini's
 # [find] section, so pfind splits one large directory across ranks by
@@ -257,7 +257,7 @@ if [ "$MODE" = cliofs ]; then
   # NO_FLARE=1: DRAM + DAOS only (the configuration to compare against DAOS).
   # The DAOS tier becomes the overflow tier, sized DAOS_X (2) x the dataset.
   if [ "${NO_FLARE:-0}" = 1 ]; then DAOS_GB=$(( DATA_MB * ${DAOS_X:-2} )); FL_GB=0; fi
-  echo "=== cache module ${CACHE:-1}; data per node ${DATA_MB}MB; tiers per node: DRAM ${RAM_GB}MB (${RAM_PCT}%)  DAOS ${DAOS_GB}MB (${DAOS_PCT}%)  Flare ${FL_GB}MB (overflow)"
+  echo "=== data per node ${DATA_MB}MB; tiers per node: DRAM ${RAM_GB}MB (${RAM_PCT}%)  DAOS ${DAOS_GB}MB (${DAOS_PCT}%)  Flare ${FL_GB}MB (overflow)"
   daos pool query "$DAOS_POOL" 2>&1 | grep -i -E 'total size|free' | head -4
   daos cont query "$DAOS_POOL" "$DAOS_CONT" > /dev/null 2>&1 \
     || { cc=$(daos cont create "$DAOS_POOL" "$DAOS_CONT" --type POSIX ${_cont_opts//,/ } 2>&1); \
@@ -358,12 +358,6 @@ EOF
   # META_LOG=1 gives the filesystem module a node-local directory journal
   # (metadata_log_path). Without it every create and delete rewrites its
   # whole directory block as a CTE blob before it is acknowledged.
-  # CACHE=1 (default): filesystem -> stream -> cache -> core. The cache
-  # module keeps a node-local raw copy (tiers scoring >= min_score) next to
-  # the authoritative copy on the blob's hash-owner node, so every byte is
-  # stored twice. CACHE_MD_ONLY=true keeps the module for its metadata role
-  # (tag write-through) but stores no node-local data copies. CACHE=0 drops it: stream and filesystem chain straight to
-  # the core and each byte is stored once, on its owner node.
   if [ "$COMPOSE" = split ]; then
     # Volatile DRAM core (540.0) beside the persistent core (512.0), under
     # the policy cache (567.0), which owns flushing DRAM copies down; the
@@ -410,17 +404,6 @@ EOF
       NEXT=568.0
     fi
     echo "=== compose split: persist_$CACHE_POLICY (flush ${WB_FLUSH_MS:-10000} ms), shm cache ${SHM_CACHE:-1} (md_only ${SHM_MD_ONLY:-true}, ${SHM_CAP:-256M}); chain top $NEXT"
-  elif [ "${CACHE:-1}" = 1 ]; then
-    cat >> clio_server.yaml <<EOF
-  - mod_name: clio_cte_cache
-    pool_name: clio_cte_cache
-    pool_query: local
-    pool_id: "563.0"
-    next_pool_id: "512.0"
-    min_score: 0.5
-    md_only: ${CACHE_MD_ONLY:-false}
-EOF
-    NEXT=563.0
   else
     NEXT=512.0
   fi
@@ -431,8 +414,8 @@ EOF
     pool_id: "565.0"
     next_pool_id: "$NEXT"
     staging_pool_id: "512.0"
-  - mod_name: clio_cte_filesystem
-    pool_name: clio_cte_filesystem
+  - mod_name: clio_cte_hash_fs
+    pool_name: clio_cte_hash_fs
     pool_query: local
     pool_id: "560.0"
     next_pool_id: "$NEXT"

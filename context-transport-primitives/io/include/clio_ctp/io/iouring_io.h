@@ -116,6 +116,18 @@ class IoUringAsyncIO : public AsyncIO {
     return SubmitIO(buffer, size, offset, true);
   }
 
+  bool WriteNow(const void *buffer, size_t size, int64_t offset,
+                IoResult &result) override {
+    if (regular_fd_ < 0) return false;
+    ssize_t n;
+    do {
+      n = pwrite(regular_fd_, buffer, size, static_cast<off_t>(offset));
+    } while (n < 0 && errno == EINTR);
+    result.bytes_transferred = n;
+    result.error_code = n < 0 ? errno : 0;
+    return true;
+  }
+
   IoToken Read(void *buffer, size_t size, int64_t offset) override {
     return SubmitIO(buffer, size, offset, false);
   }

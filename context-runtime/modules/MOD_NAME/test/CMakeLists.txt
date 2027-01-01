@@ -236,7 +236,7 @@ if(CLIO_CORE_ENABLE_TESTS)
   )
 
   add_test(
-    NAME cr_all_streaming_tests
+    NAME cr_mod_streaming_tests
     COMMAND ${STREAMING_TEST_TARGET}
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
   )
@@ -254,7 +254,7 @@ if(CLIO_CORE_ENABLE_TESTS)
     cr_all_flush_tests
     cr_all_comutex_tests
     cr_all_wait_functionality_tests
-    cr_all_streaming_tests
+    cr_mod_streaming_tests
     cr_all_collective_tests
     PROPERTIES
       TIMEOUT 300

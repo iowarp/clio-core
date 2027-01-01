@@ -160,6 +160,14 @@ struct FilesystemConfig {
    * page uses `data_score`). Ignored while `data_score` is off.
    */
   clio::run::u32 data_score_head_pages_;
+  /**
+   * How many 1 MiB pages to load ahead of many small reads that move through
+   * one file together (YAML `read_ahead_pages`). The pages' owners load them
+   * into the cache below, so this only helps over the shm write-through
+   * cache. 0 is off; -1 (the default) is the module's own choice: 32 in
+   * shm_hashfs, off in hash_fs.
+   */
+  int read_ahead_pages_;
 
   FilesystemConfig()
       : next_pool_id_(clio::run::PoolId::GetNull()),
@@ -169,7 +177,8 @@ struct FilesystemConfig {
         dir_log_compact_bytes_(256ull << 10),
         case_insensitive_(false),
         data_score_(-1.0f),
-        data_score_head_pages_(1) {}
+        data_score_head_pages_(1),
+        read_ahead_pages_(-1) {}
   FilesystemConfig(const clio::run::PoolId &pool_id, const FilesystemConfig &other)
       : next_pool_id_(other.next_pool_id_),
         meta_pool_id_(other.meta_pool_id_),
@@ -179,7 +188,8 @@ struct FilesystemConfig {
         dir_log_compact_bytes_(other.dir_log_compact_bytes_),
         case_insensitive_(other.case_insensitive_),
         data_score_(other.data_score_),
-        data_score_head_pages_(other.data_score_head_pages_) {
+        data_score_head_pages_(other.data_score_head_pages_),
+        read_ahead_pages_(other.read_ahead_pages_) {
     (void)pool_id;
   }
 
@@ -187,7 +197,7 @@ struct FilesystemConfig {
   void serialize(Archive &ar) {
     ar(next_pool_id_, metadata_log_path_, stream_pool_id_, dir_split_entries_,
        case_insensitive_, dir_log_compact_bytes_, data_score_,
-       data_score_head_pages_, meta_pool_id_);
+       data_score_head_pages_, meta_pool_id_, read_ahead_pages_);
   }
 
   /**
@@ -243,6 +253,9 @@ struct FilesystemConfig {
       if (node["data_score_head_pages"]) {
         data_score_head_pages_ =
             node["data_score_head_pages"].as<clio::run::u32>();
+      }
+      if (node["read_ahead_pages"]) {
+        read_ahead_pages_ = node["read_ahead_pages"].as<int>();
       }
     } catch (...) {
       // best-effort
@@ -305,6 +318,10 @@ struct OpenTask : public clio::run::Task {
   IN clio::run::u64 lease_daemon_;
   IN clio::run::u32 lease_ms_;            ///< lease length asked for
   OUT clio::run::priv::string grants_;    ///< EncodeLeaseGrants; empty: none
+  /** The daemon of a mount, which gets a kLeasePages on the file; 0: none. */
+  IN clio::run::u64 watch_daemon_;
+  /** DataMark::ForeignTo the caller, with the attributes (has_attr_). */
+  OUT clio::run::u64 foreign_;
 
   OpenTask()
       : clio::run::Task(), path_(CTP_MALLOC), flags_(0), mode_(0644),
@@ -312,7 +329,7 @@ struct OpenTask : public clio::run::Task {
         ino_(0), ctime_(0), mtime_(0), atime_(0), uid_(0xFFFFFFFFu),
         gid_(0xFFFFFFFFu), attr_mode_(0xFFFFFFFFu), nlink_(1),
         multi_writer_(0), lease_daemon_(0), lease_ms_(0),
-        grants_(CTP_MALLOC) {}
+        grants_(CTP_MALLOC), watch_daemon_(0), foreign_(0) {}
   explicit OpenTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                     const clio::run::PoolQuery &pool_query, const std::string &path,
                     clio::run::u32 flags, clio::run::u32 mode)
@@ -322,7 +339,7 @@ struct OpenTask : public clio::run::Task {
         ctime_(0), mtime_(0), atime_(0), uid_(0xFFFFFFFFu),
         gid_(0xFFFFFFFFu), attr_mode_(0xFFFFFFFFu), nlink_(1),
         multi_writer_(0), lease_daemon_(0), lease_ms_(0),
-        grants_(CTP_MALLOC) {}
+        grants_(CTP_MALLOC), watch_daemon_(0), foreign_(0) {}
   void Copy(const ctp::ipc::FullPtr<OpenTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
@@ -336,14 +353,17 @@ struct OpenTask : public clio::run::Task {
     multi_writer_ = o->multi_writer_;
     lease_daemon_ = o->lease_daemon_; lease_ms_ = o->lease_ms_;
     grants_ = o->grants_;
+    watch_daemon_ = o->watch_daemon_; foreign_ = o->foreign_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(path_, flags_, mode_, lease_daemon_, lease_ms_);
+    Task::SerializeIn(ar); ar(path_, flags_, mode_, lease_daemon_, lease_ms_,
+                             watch_daemon_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
     ar(handle_, size_, created_, tag_packed_, has_attr_, ino_, ctime_, mtime_,
-       atime_, uid_, gid_, attr_mode_, nlink_, multi_writer_, grants_);
+       atime_, uid_, gid_, attr_mode_, nlink_, multi_writer_, grants_,
+       foreign_);
   }
 };
 
@@ -476,6 +496,10 @@ struct MultiCreateTask : public clio::run::Task {
   }
 };
 
+/** AdvanceSizeTask::fence_gen_ of a writer whose size raise follows its
+ *  writes at once (no truncate can fall between them): never fenced. */
+GLOBAL_CROSS_CONST clio::run::u64 kNoSizeFence = ~0ull;
+
 /**
  * AdvanceSize: raise a file's logical size, keyed by TAG rather than path or
  * handle. This is the rename-proof size push for sieve-minted files: a
@@ -513,12 +537,23 @@ struct AdvanceSizeTask : public clio::run::Task {
    * replies (one round trip instead of two).
    */
   IN clio::run::u32 from_;
+  /**
+   * Truncate fence (#1662) for a raise published after its writes (shm_hash
+   * publishes at close/fsync): the inode's shrink generation as the writer
+   * last saw it (shrink_gen_ of its previous raise; 0: none seen), or
+   * kNoSizeFence. When a truncate came between, the home raises the size
+   * only as far as the file's pages that survived the truncate reach.
+   */
+  IN clio::run::u64 fence_gen_;
   OUT clio::run::u64 old_size_;
+  /** The inode's shrink generation at its home after this was applied. */
+  OUT clio::run::u64 shrink_gen_;
   /** The inode push for from_'s own copy (EncInodePush), or empty. */
   OUT clio::run::priv::string self_push_;
   AdvanceSizeTask()
       : clio::run::Task(), tag_packed_(0), size_(0), reserve_(0),
-        mtime_ns_(0), from_(~0u), old_size_(0), self_push_(CTP_MALLOC) {}
+        mtime_ns_(0), from_(~0u), fence_gen_(kNoSizeFence), old_size_(0),
+        shrink_gen_(0), self_push_(CTP_MALLOC) {}
   explicit AdvanceSizeTask(const clio::run::TaskId &task_id,
                            const clio::run::PoolId &pool_id,
                            const clio::run::PoolQuery &pool_query,
@@ -527,21 +562,23 @@ struct AdvanceSizeTask : public clio::run::Task {
                            clio::run::u64 mtime_ns = 0)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kAdvanceSize),
         tag_packed_(tag_packed), size_(size), reserve_(reserve),
-        mtime_ns_(mtime_ns), from_(~0u), old_size_(0),
-        self_push_(CTP_MALLOC) {}
+        mtime_ns_(mtime_ns), from_(~0u), fence_gen_(kNoSizeFence),
+        old_size_(0), shrink_gen_(0), self_push_(CTP_MALLOC) {}
   void Copy(const ctp::ipc::FullPtr<AdvanceSizeTask> &o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
     clio::run::Task::Copy(o.template Cast<clio::run::Task>());
     tag_packed_ = o->tag_packed_; size_ = o->size_; reserve_ = o->reserve_;
-    mtime_ns_ = o->mtime_ns_; from_ = o->from_; old_size_ = o->old_size_;
+    mtime_ns_ = o->mtime_ns_; from_ = o->from_; fence_gen_ = o->fence_gen_;
+    old_size_ = o->old_size_; shrink_gen_ = o->shrink_gen_;
     self_push_ = o->self_push_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(tag_packed_, size_, reserve_, mtime_ns_, from_);
+    Task::SerializeIn(ar);
+    ar(tag_packed_, size_, reserve_, mtime_ns_, from_, fence_gen_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
-    Task::SerializeOut(ar); ar(old_size_, self_push_);
+    Task::SerializeOut(ar); ar(old_size_, shrink_gen_, self_push_);
   }
 };
 

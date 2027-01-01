@@ -93,6 +93,30 @@ bool IsNetworkFs(const std::string &file_path) {
 #endif
 }
 
+/**
+ * The I/O backend for a backing file: CLIO_BDEV_AIO if it is set (posix,
+ * libaio, io_uring, or default for the best one that works here), else POSIX
+ * AIO on network filesystems and the default elsewhere.
+ * @param file_path the backing file
+ * @return the backend to try first
+ */
+ctp::AsyncIoBackend ChooseIoBackend(const std::string &file_path) {
+  using Backend = ctp::AsyncIoBackend;
+  const char *e = std::getenv("CLIO_BDEV_AIO");
+  if (e == nullptr) {
+    return IsNetworkFs(file_path) ? Backend::kPosixAio : Backend::kDefault;
+  }
+  const std::string want(e);
+  if (want == "posix") return Backend::kPosixAio;
+  if (want == "libaio") return Backend::kLinuxAio;
+  if (want == "io_uring") return Backend::kIoUring;
+  if (want != "default") {
+    HLOG(kWarning, "CLIO_BDEV_AIO={}: not posix, libaio, io_uring or default; "
+         "using the default", want);
+  }
+  return Backend::kDefault;
+}
+
 std::unique_ptr<ctp::AsyncIO> OpenBackingFile(clio::run::u32 io_depth,
                                               const std::string &file_path,
                                               bool create = false) {
@@ -106,16 +130,16 @@ std::unique_ptr<ctp::AsyncIO> OpenBackingFile(clio::run::u32 io_depth,
   // blocked a runtime worker for the full network round trip (IO500 at 16
   // nodes: workers STALLED for seconds, metadata commits took 75 s). POSIX
   // AIO performs the I/O on helper threads, keeping workers free.
-  // CLIO_BDEV_AIO=posix|default overrides the detection.
-  bool use_posix = IsNetworkFs(file_path);
-  if (const char *e = std::getenv("CLIO_BDEV_AIO")) {
-    use_posix = std::string(e) == "posix";
-  }
-  if (use_posix) {
-    auto pio = ctp::AsyncIoFactory::Get(io_depth, ctp::AsyncIoBackend::kPosixAio);
-    if (pio && pio->Open(file_path, flags, 0644)) {
-      if (create) LogIoBackend(file_path, ctp::AsyncIoBackend::kPosixAio);
-      return pio;
+  const ctp::AsyncIoBackend chosen = ChooseIoBackend(file_path);
+  if (chosen != ctp::AsyncIoBackend::kDefault) {
+    auto cio = ctp::AsyncIoFactory::Get(io_depth, chosen);
+    if (cio && cio->Open(file_path, flags, 0644)) {
+      if (create) LogIoBackend(file_path, chosen);
+      return cio;
+    }
+    if (create) {
+      HLOG(kWarning, "bdev {}: {} cannot be used here; using the default",
+           file_path, ctp::AsyncIoFactory::BackendName(chosen));
     }
   }
   auto io = ctp::AsyncIoFactory::Get(io_depth);
@@ -179,6 +203,32 @@ int ReserveFileSpace(const std::string &file_path, clio::run::u64 from,
   (void)to;
   return 0;
 #endif
+}
+
+/**
+ * Make a file longer, with real disk blocks behind the new part.
+ *
+ * Changing the size or the extents of a file waits until every direct write
+ * under way to it has finished, so each call here empties the drive's queue
+ * once. Reserving sets the size as well; the size is set separately only
+ * where the filesystem cannot reserve.
+ * @param io the open file
+ * @param file_path its path
+ * @param from its length now
+ * @param to the length wanted
+ * @return 0, or the errno; the file is then back at from
+ */
+int ExtendFile(ctp::AsyncIO *io, const std::string &file_path,
+               clio::run::u64 from, clio::run::u64 to) {
+  int rc = ReserveFileSpace(file_path, from, to);
+  if (rc == 0) {
+    const int64_t size = io->GetFileSize();
+    if (size >= 0 && static_cast<clio::run::u64>(size) >= to) return 0;
+    if (io->Truncate(static_cast<size_t>(to))) return 0;
+    rc = EIO;
+  }
+  io->Truncate(static_cast<size_t>(from));
+  return rc;
 }
 
 /**
@@ -292,7 +342,8 @@ bool FsBdevTransport::Init(const CreateParams& params,
   io_depth_ = params.io_depth_;
   fail_marker_.path_ = file_path_ + ".fail";
   nospace_marker_.path_ = file_path_ + ".nospace";
-  for (InjectMarker *m : {&fail_marker_, &nospace_marker_}) {
+  again_marker_.path_ = file_path_ + ".again";
+  for (InjectMarker *m : {&fail_marker_, &nospace_marker_, &again_marker_}) {
     m->checked_ns_.store(0, std::memory_order_relaxed);
     m->present_.store(false, std::memory_order_relaxed);
   }
@@ -495,18 +546,13 @@ bool FsBdevTransport::ExtendStripeFile(const std::string &path,
     io->Close();
     return true;  // already long enough (another growth or a torn run)
   }
-  bool ok = io->Truncate(static_cast<size_t>(to));
-  if (ok) {
-    const int rrc = ReserveFileSpace(path, cur, to);
-    if (rrc != 0) {
-      HLOG(kWarning, "EnsureFileBacked: no disk space to grow {} to {} "
-           "bytes ({})", path, to, std::strerror(rrc));
-      io->Truncate(static_cast<size_t>(cur));
-      ok = false;
-    }
+  const int rc = ExtendFile(io.get(), path, cur, to);
+  if (rc != 0) {
+    HLOG(kWarning, "EnsureFileBacked: cannot grow {} to {} bytes ({})", path,
+         to, std::strerror(rc));
   }
   io->Close();
-  return ok;
+  return rc == 0;
 }
 
 void FsBdevTransport::UndoStripeGrowth(
@@ -579,6 +625,69 @@ void FsBdevTransport::LogWriteFailure(int error_code,
          error_code, std::strerror(error_code), logical_off, seg, file_index,
          ne);
   }
+}
+
+size_t FsBdevTransport::WriteNowMax() {
+  static const size_t v = [] {
+    const char *e = std::getenv("CLIO_BDEV_WRITE_NOW");
+    return e != nullptr && *e != '\0'
+               ? static_cast<size_t>(ctp::ConfigParse::ParseSize(e))
+               : kWriteNowMax;
+  }();
+  return v;
+}
+
+bool FsBdevTransport::TryWriteNow(ctp::AsyncIO *aio, const void *data,
+                                  size_t size, clio::run::u64 offset,
+                                  ctp::IoResult *result) {
+  if (size > WriteNowMax()) return false;
+  const auto now = [] {
+    return static_cast<clio::run::u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+  };
+  const clio::run::u64 t0 = now();
+  if (t0 < write_now_after_ns_.load(std::memory_order_relaxed)) return false;
+  if (!aio->WriteNow(data, size, static_cast<int64_t>(offset), *result)) {
+    return false;
+  }
+  const clio::run::u64 t1 = now();
+  if (t1 - t0 > kWriteNowSlowNs) {
+    write_now_after_ns_.store(t1 + kWriteNowPauseNs,
+                              std::memory_order_relaxed);
+  }
+  return true;
+}
+
+bool FsBdevTransport::AgainInjected(int again, ctp::IoResult *result) {
+  if (!MarkerPresent(again_marker_, "requests are answered with EAGAIN")) {
+    return false;
+  }
+  std::error_code ec;
+  const auto n = std::filesystem::file_size(again_marker_.path_, ec);
+  if (ec || static_cast<std::uintmax_t>(again) >= n) return false;
+  result->bytes_transferred = -1;
+  result->error_code = EAGAIN;
+  return true;
+}
+
+bool FsBdevTransport::SubmitAgain(const ctp::IoResult &result, int *again,
+                                  const char *what) {
+  if (!ctp::IsTransient(ctp::ClassifyErrno(result.error_code))) return false;
+  if (*again >= kMaxAgain) {
+    HLOG(kError, "bdev {}: a {} still fails after {} more tries: {}",
+         file_path_, what, *again, std::strerror(result.error_code));
+    return false;
+  }
+  ++*again;
+  static std::atomic<clio::run::u64> total{0};
+  const clio::run::u64 n = total.fetch_add(1) + 1;
+  if ((n & (n - 1)) == 0) {
+    HLOG(kWarning, "bdev {}: a {} was answered with {}; submitting it again "
+         "(#{} so far)", file_path_, what, std::strerror(result.error_code),
+         n);
+  }
+  return true;
 }
 
 ctp::IoToken FsBdevTransport::SubmitReadSegment(ctp::AsyncIO *aio, char *dst,
@@ -716,9 +825,9 @@ bool FsBdevTransport::Sync() {
     HLOG(kError, "bdev Sync: {} failed (injected device fault)", file_path_);
     return false;
   }
-  // Data first, then the allocator state that references it: a crash in
-  // between leaves synced bytes in blocks the log may not show yet (the
-  // CTE's own WAL still does), never a logged block whose bytes are lost.
+  // The data and the allocator log together, so that the drive can merge
+  // their flushes. Their order does not matter: nothing refers to a block
+  // until a commit record of the CTE does, and that comes after both.
   if (!BackingFileIntact("sync")) return false;
   // Group commit. Every CTE fsync syncs the whole multi-GB tier file, and
   // under tiering load hundreds of them queued up, each a full fdatasync
@@ -747,8 +856,12 @@ bool FsBdevTransport::Sync() {
   const clio::run::u64 covers = gc_next_;  // everyone registered so far
   const clio::run::u64 start_mut = mutations_.load(std::memory_order_acquire);
   lk.unlock();
-  const int err = SyncBackingFiles();
-  if (err == 0) FlushAllocLog();
+  int err = 0;
+  {
+    std::thread log_sync([this] { FlushAllocLog(); });
+    err = SyncBackingFiles();
+    log_sync.join();
+  }
   lk.lock();
   gc_running_ = false;
   gc_done_ = covers;
@@ -949,21 +1062,26 @@ bool FsBdevTransport::GrowBackingFile(clio::run::u64 backed,
     HLOG(kError, "EnsureFileBacked: failed to open {} to grow it", file_path_);
     return false;
   }
-  bool ok = io->Truncate(static_cast<size_t>(target));
-  if (ok) {
-    const int rrc = ReserveFileSpace(file_path_, backed, target);
-    if (rrc != 0) {
-      // Out of disk: undo the sparse growth so the file never claims space
-      // it does not have; the allocation fails as a full device.
-      HLOG(kWarning, "EnsureFileBacked: no disk space to grow {} to {} "
-           "bytes ({})", file_path_, target, std::strerror(rrc));
-      io->Truncate(static_cast<size_t>(backed));
-      ok = false;
-    }
+  // Out of disk: the file is left as it was, so it never claims space it does
+  // not have; the allocation fails as a full device.
+  const int rc = ExtendFile(io.get(), file_path_, backed, target);
+  if (rc != 0) {
+    HLOG(kWarning, "EnsureFileBacked: cannot grow {} to {} bytes ({})",
+         file_path_, target, std::strerror(rc));
   }
   io->Close();
   NoteMutation();
-  return ok;
+  return rc == 0;
+}
+
+clio::run::u64 FsBdevTransport::ExtraGrowthUnits(clio::run::u64 backed) const {
+  if (growth_unit_ == 0) return 0;
+  const clio::run::u64 host = HostFreeBytes();
+  if (host == ~clio::run::u64(0)) return 0;  // not known (yet)
+  const clio::run::u64 by_file = backed / 2 / growth_unit_;
+  const clio::run::u64 by_disk = host / 4 / growth_unit_;
+  // The first two units are single steps: small devices stay small.
+  return std::min({by_file > 0 ? by_file - 1 : 0, by_disk, kMaxExtraUnits});
 }
 
 bool FsBdevTransport::EnsureFileBacked(clio::run::u64 end_offset) {
@@ -981,6 +1099,7 @@ bool FsBdevTransport::EnsureFileBacked(clio::run::u64 end_offset) {
   clio::run::u64 target = end_offset;
   if (growth_unit_ > 0) {
     target = ((end_offset + growth_unit_ - 1) / growth_unit_) * growth_unit_;
+    target += ExtraGrowthUnits(backed) * growth_unit_;
   }
   // At most to the capacity, or as far as an extended device needs.
   const clio::run::u64 limit =
@@ -1015,6 +1134,7 @@ bool FsBdevTransport::EnsureFileBacked(clio::run::u64 end_offset) {
   grow_fail_end_ = 0;
   HLOG(kDebug, "EnsureFileBacked: grew {} from {} to {} bytes", file_path_,
        backed, target);
+  TakeHostFree(target - backed);
   file_backed_bytes_.store(target, std::memory_order_release);
   return true;
 }
@@ -1072,6 +1192,16 @@ clio::run::u64 FsBdevTransport::HostFreeBytes() const {
     cache.refreshing.store(false, std::memory_order_release);
   }
   return fallback;
+}
+
+void FsBdevTransport::TakeHostFree(clio::run::u64 bytes) {
+  HostFreeCache &cache = *host_free_cache_;
+  if (cache.sampled_ns.load(std::memory_order_acquire) == 0) return;
+  clio::run::u64 was = cache.free_bytes.load(std::memory_order_relaxed);
+  while (was != ~clio::run::u64(0) &&
+         !cache.free_bytes.compare_exchange_weak(was, was - std::min(was, bytes),
+                                                 std::memory_order_relaxed)) {
+  }
 }
 
 clio::run::u64 FsBdevTransport::GetRemainingSize() const {
@@ -1335,6 +1465,7 @@ clio::run::TaskResume FsBdevTransport::WriteBlocks(ctp::ipc::FullPtr<WriteTask> 
     // Each segment lies inside one stripe file (NextWriteSegment clamps at
     // stripe boundaries), so it is one AIO write to that file's context.
     clio::run::u64 seg_done = 0;
+    int again = 0;
     while (seg_done < block_write_size) {
       const clio::run::u64 fo = block.offset_ + seg_done;
       const clio::run::u64 seg =
@@ -1346,22 +1477,30 @@ clio::run::TaskResume FsBdevTransport::WriteBlocks(ctp::ipc::FullPtr<WriteTask> 
           PrepareWriteSegment(seg_src, seg, loc.file_offset, &seg_data);
 
       ctp::AsyncIO *aio = io_ctx->async_ios_[loc.file_index].get();
-      ctp::IoToken token = aio->Write(seg_data, static_cast<size_t>(seg),
-                                      static_cast<int64_t>(loc.file_offset));
-      if (token == ctp::kInvalidIoToken) {
-        task->return_code_ = 2;
-        task->bytes_written_ = total_bytes_written + seg_done;
-        CLIO_CO_RETURN;
-      }
-
       ctp::IoResult result;
-      while (!aio->IsComplete(token, result)) {
-        CLIO_CO_AWAIT(clio::run::yield(10.0));
+      if (!AgainInjected(again, &result) &&
+          !TryWriteNow(aio, seg_data, static_cast<size_t>(seg),
+                       loc.file_offset, &result)) {
+        ctp::IoToken token = aio->Write(seg_data, static_cast<size_t>(seg),
+                                        static_cast<int64_t>(loc.file_offset));
+        if (token == ctp::kInvalidIoToken) {
+          task->return_code_ = 2;
+          task->bytes_written_ = total_bytes_written + seg_done;
+          CLIO_CO_RETURN;
+        }
+        while (!aio->IsComplete(token, result)) {
+          CLIO_CO_AWAIT(clio::run::yield(10.0));
+        }
       }
       NoteMutation();  // even a failed write may have landed some bytes
       if (bounce) {
         GiveBounce(std::move(bounce), static_cast<size_t>(seg));
       }
+      if (SubmitAgain(result, &again, "write")) {
+        CLIO_CO_AWAIT(clio::run::yield(kAgainPauseUs));
+        continue;
+      }
+      again = 0;
 
       if (result.error_code != 0) {
         LogWriteFailure(result.error_code, fo, seg, loc.file_index);
@@ -1446,6 +1585,7 @@ clio::run::TaskResume FsBdevTransport::ReadBlocks(ctp::ipc::FullPtr<ReadTask> ta
     const bool in_capacity =
         block.offset_ + block_read_size <= allocator_.GetAddressEnd();
     clio::run::u64 seg_read = 0;
+    int again = 0;
     while (seg_read < block_read_size) {
       const clio::run::u64 fo = block.offset_ + seg_read;
       const clio::run::u64 seg = std::min(block_read_size - seg_read,
@@ -1455,19 +1595,25 @@ clio::run::TaskResume FsBdevTransport::ReadBlocks(ctp::ipc::FullPtr<ReadTask> ta
 
       ctp::AsyncIO *aio = io_ctx->async_ios_[loc.file_index].get();
       AlignedBuf rbounce;
-      ctp::IoToken token =
-          SubmitReadSegment(aio, seg_dst, seg, loc.file_offset, rbounce);
-      if (token == ctp::kInvalidIoToken) {
-        task->return_code_ = 2;
-        task->bytes_read_ = total_bytes_read + seg_read;
-        CLIO_CO_RETURN;
-      }
-
       ctp::IoResult result;
-      while (!aio->IsComplete(token, result)) {
-        CLIO_CO_AWAIT(clio::run::yield(10.0));
+      if (!AgainInjected(again, &result)) {
+        ctp::IoToken token =
+            SubmitReadSegment(aio, seg_dst, seg, loc.file_offset, rbounce);
+        if (token == ctp::kInvalidIoToken) {
+          task->return_code_ = 2;
+          task->bytes_read_ = total_bytes_read + seg_read;
+          CLIO_CO_RETURN;
+        }
+        while (!aio->IsComplete(token, result)) {
+          CLIO_CO_AWAIT(clio::run::yield(10.0));
+        }
       }
       FinishBouncedRead(rbounce, seg_dst, seg, result);
+      if (SubmitAgain(result, &again, "read")) {
+        CLIO_CO_AWAIT(clio::run::yield(kAgainPauseUs));
+        continue;
+      }
+      again = 0;
 
       if (result.error_code != 0) {
         task->return_code_ = 4;

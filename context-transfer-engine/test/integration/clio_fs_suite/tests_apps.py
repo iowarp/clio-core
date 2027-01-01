@@ -22,8 +22,12 @@ def src_tarball(ctx):
                                       '../../../..'))
   out = os.path.join(ctx.cl.run_dir, 'src.tar')
   if not os.path.exists(out):
-    os.system(f'tar -C {repo} -cf {out} --exclude=.git context-transfer-engine'
-              f' context-runtime/include context-runtime/src 2>/dev/null')
+    rc = os.system(f'tar -C {repo} -cf {out} --exclude=.git '
+                   f'context-transfer-engine context-runtime/include '
+                   f'context-runtime/src')
+    if rc != 0:  # e.g. the suite runs from a copy outside the repo
+      os.unlink(out)
+      ctx.check(False, f'cannot pack the sources of {repo} (rc {rc})')
   SRC_TARBALL = out
   return out
 

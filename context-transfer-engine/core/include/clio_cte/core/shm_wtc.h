@@ -95,6 +95,9 @@ inline const clio::run::PoolId kDefaultPoolId(568, 0);
  *  kCtePutDroppable). Replace/append depend on the chain's state, so a put
  *  with any other flag is refused (kMiss) and takes the task path. */
 static constexpr u32 kPerBlobPutFlags = 0x2u;
+/** SetTagError rc: the bytes are stored, but a node may still have old copies
+ *  (core's kDropOwedRc). */
+static constexpr u32 kRcDropOwed = 66u;
 /** Put hint (equals kCtePutNewBlob): the blob exists nowhere else and no
  *  other put of it has started, so a put that inserts its entry marks it
  *  kComplete. Not stored with the blob; TryPut strips it. */
@@ -243,8 +246,8 @@ struct BlobEntry {
   std::atomic<u64> retired_;
   std::atomic<u64> write_gen_;     /**< bumped by every logged write */
   std::atomic<u64> inval_epoch_;   /**< bumped by every invalidation */
-  std::atomic<u64> hits_;          /**< frecency: access count */
-  std::atomic<u64> last_access_ns_;/**< frecency: last access */
+  std::atomic<u64> hits_;          /**< frecency: accesses (NoteAccess) */
+  std::atomic<u64> last_access_ns_;/**< frecency: last counted access */
   /** Seqlock over the buffer bytes: writers bump wbegin_ under the stripe
    *  lock before their memcpy and wend_ after it. A reader copies only when
    *  they are equal and re-checks wbegin_ afterwards (torn-read guard). */
@@ -266,8 +269,10 @@ struct TagEntry {
   u32 minor_;
   std::atomic<u32> sticky_rc_;     /**< first failed flush of this tag */
   u32 name_len_;                   /**< kTagNameValid */
-  u64 fail_id_;                    /**< latest failed flush, 0: none; stays */
-  u32 fail_rc_;                    /**< its rc */
+  u64 fail_id_;                    /**< latest flush that lost bytes, 0: none;
+                                        stays */
+  u64 owed_id_;                    /**< latest that lost none (kRcDropOwed) */
+  u32 fail_rc_;                    /**< rc of fail_id_ */
   u32 pad_;
   u64 name_hash_;                  /**< KeyHash of the name (NameSlot key) */
   u64 size_;                       /**< kTagAttrValid: total bytes */
@@ -400,7 +405,7 @@ struct Stats {
 /** Segment root: the first allocation in the segment. */
 struct Root {
   static constexpr u64 kMagic = 0x3143544357534C43ull;  // "CLSWCTC1"
-  static constexpr u32 kVersion = 17;
+  static constexpr u32 kVersion = 18;
 
   u64 magic_;
   u32 version_;
@@ -464,7 +469,8 @@ struct Root {
   std::atomic<i32> flusher_pid_;
   std::atomic<i32> flusher_tid_;
   std::atomic<u32> num_homes_;     /**< containers homes are hashed over */
-  u32 homes_pad_;
+  /** How long landing a put may wait for other nodes to drop old copies. */
+  std::atomic<u32> drop_wait_ms_;
   u32 md_only_;                    /**< metadata only: no blob bytes */
   /** Granule mode (kDataBdev / kDataSelf): blob bytes live in granules of extents
    *  leased from a node-local RAM bdev, not in this segment. */
@@ -591,6 +597,14 @@ class View {
 
   /** Unmap; the runtime also unlinks the segment when it owns it. */
   void Detach();
+
+  /**
+   * Map every leased extent's pages into this process on a thread of its own.
+   * The cache took that memory when it was created, so this commits none; it
+   * spares the first write or read of each page a fault. For a process that
+   * lives long (a mount). No-op when started before; Detach ends it.
+   */
+  void StartPrefault();
 
   /** True when attached/formatted and ready. */
   bool Ready() const {
@@ -829,7 +843,8 @@ class View {
   void ForgetTagCreated(u32 major, u32 minor);
   /**
    * Record a failed flush for a tag: for TakeTagError (first error sticks)
-   * and for TagFailure (the latest).
+   * and for TagFailure (the latest). One without a loss (kRcDropOwed) is kept
+   * apart, so that neither hides the other or brings it up again.
    * @param major the tag's major id
    * @param minor the tag's minor id
    * @param rc the flush's rc
@@ -837,14 +852,16 @@ class View {
    */
   void SetTagError(u32 major, u32 minor, u32 rc, u64 id);
   /**
-   * Read a tag's latest failed flush. It stays until the tag is dropped, so
-   * that every client learns of it, each once by the id (#1732).
+   * Read a tag's latest failed flush that the caller doesn't know yet, one
+   * that lost bytes before one that didn't. They stay until the tag is
+   * dropped, so that every client learns of them, each once by the id (#1732).
    * @param major the tag's major id
    * @param minor the tag's minor id
+   * @param known ids of the failures the caller has reported
    * @param id receives the failure's id, 0 if there is none
    * @return the failed flush's rc, or 0
    */
-  u32 TagFailure(u32 major, u32 minor, u64 *id);
+  u32 TagFailure(u32 major, u32 minor, const std::vector<u64> &known, u64 *id);
   /** @return and clear the error of tags the tag table had no room for */
   u32 TakeGlobalError() { return root_->global_rc_.exchange(0); }
   /** Return and clear a tag's sticky error (0 = none). */
@@ -1005,6 +1022,11 @@ class View {
            e->rt_pins_.load(std::memory_order_acquire) != 0;
   }
 
+  /** @param ms see Root::drop_wait_ms_ (runtime only) */
+  void SetDropWaitMs(u32 ms) { root_->drop_wait_ms_.store(ms); }
+  /** @return Root::drop_wait_ms_ */
+  u32 DropWaitMs() const { return root_->drop_wait_ms_.load(); }
+
   /** Total slots in the blob table. */
   u32 NumSlots() const { return root_->slots_per_stripe_ * kStripes; }
 
@@ -1140,6 +1162,14 @@ class View {
   void SanitizeLocked(BlobEntry *e);
   /** Record this mapping in the process-wide set of mapped segments. */
   void NoteMapped();
+  /** Accesses to a blob within this time of a counted one are part of it. */
+  static constexpr u64 kOneAccessNs = 2ull * 1000 * 1000 * 1000;
+  /**
+   * Count an access to an entry for eviction. Accesses close together count
+   * once: a page read or written in pieces is used once, not many times, and
+   * must not outrank pages loaded ahead of the same stream.
+   */
+  void NoteAccess(BlobEntry *e);
   /** Frecency of an entry. */
   double Frecency(const BlobEntry *e, u64 now) const;
   /** Pointer into the segment. */
@@ -1183,6 +1213,10 @@ class View {
    *  process now ("0" = all of them, else a size budget), so first touches
    *  inside a measured run do not each take a fault. Contents unchanged. */
   void PrefaultData();
+  /** Map up to `budget` bytes of the extents, until prefault_stop_. */
+  void MapExtents(u64 budget);
+  std::thread prefault_;  ///< started by StartPrefault, joined by Detach
+  std::atomic<bool> prefault_stop_{false};
   /** Address of a granule's first byte in the RAM bdev. */
   char *GranPtr(u32 g) const { return data_base_ + gran_off_[g]; }
   /** Grow an entry by `add` granules (data_lock_ held); all or nothing. */

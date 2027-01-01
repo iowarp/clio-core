@@ -46,6 +46,9 @@
  * runs 40) of a timing race. A last round keeps a writer publishing the
  * file in a loop for the whole truncate: the truncate's publish waits only
  * for publishes started before it, so it must still return.
+ *
+ * Also: a write to a file that another node writes, too, must be at the page's
+ * owner when it returns, whatever the kernel's page cache does (#1815).
  */
 
 #include <fcntl.h>
@@ -66,6 +69,7 @@
 
 #include "clio_cte/hash_fs/hash_fs_client.h"
 #include "clio_cte/shm_hashfs/data_path.h"
+#include "clio_cte/shm_hashfs/shm_hashfs_client.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
 #include "runtime_server.h"
@@ -328,6 +332,36 @@ bool PublishUnderLoad(clio::cte::hash_fs::Client *cfs,
   return ok;
 }
 
+/** An shm_hashfs client that can pretend another node writes a file, too. */
+class SharedFileClient : public clio::cte::shm_hashfs::Client {
+ public:
+  /**
+   * Write 8 KiB through a new read-write descriptor, as the FUSE mount does.
+   * @param path the file, created here
+   * @param shared the file's home reports a second writing node at open
+   * @param buffered out: whether the write only reached this node's cache
+   * @return true when every call succeeded and the kernel's page cache is
+   *         kept, which a program that maps the file needs (#1818)
+   */
+  bool WriteAs(const std::string &path, bool shared, bool *buffered) {
+    const int fd = OpenFd(path, O_CREAT | O_RDWR, 0644);
+    if (fd < 0) return false;
+    clio::cte::core::TagId tag;
+    {
+      std::lock_guard<std::mutex> g(fd_mu_);
+      fds_[fd].multi_writer = shared;
+      tag = fds_[fd].tag;
+    }
+    // Pid 0 is no process, so it is no rank of a parallel job either.
+    const bool cached = !OpenHints(fd, /*pid=*/0).direct_io;
+    const std::vector<char> data(8192, 'x');
+    const auto n = PwriteFd(fd, data.data(), data.size(), 0);
+    *buffered = HasUnpublished(clio::cte::hash_fs::FsPack(tag));
+    const bool closed = CloseFd(fd) == 0;
+    return cached && closed && n == static_cast<decltype(n)>(data.size());
+  }
+};
+
 }  // namespace
 
 TEST_CASE("shm_hashfs: a publish racing a truncate does not regrow the file",
@@ -357,7 +391,11 @@ TEST_CASE("shm_hashfs: a publish racing a truncate does not regrow the file",
   auto *cfs = CLIO_HFS_CLIENT;
   REQUIRE(cfs != nullptr);
   clio::cte::shm_hashfs::DataPath dp;
-  const bool cached = dp.Bind(cfs);
+  clio::run::u32 self = 0;
+  clio::run::u32 count = 0;
+  REQUIRE(cfs->PoolShape(&self, &count));
+  REQUIRE(count == 1);
+  const bool cached = dp.Bind(cfs, self, count);
   fprintf(stderr, "publish_race: data path %s\n",
           cached ? "through the shm cache segment" : "on the task path");
 
@@ -382,6 +420,14 @@ TEST_CASE("shm_hashfs: a publish racing a truncate does not regrow the file",
           wrong);
   REQUIRE(wrong == 0);
   REQUIRE(PublishUnderLoad(cfs, &dp, "/publish_race_load.bin", data));
+
+  SharedFileClient client;
+  REQUIRE(client.Create("clio_cte_hash_fs"));
+  bool buffered = false;
+  REQUIRE(client.WriteAs("clio::/own.bin", /*shared=*/false, &buffered));
+  REQUIRE(buffered);  // the write is seen where the next check looks for it
+  REQUIRE(client.WriteAs("clio::/shared.bin", /*shared=*/true, &buffered));
+  REQUIRE_FALSE(buffered);
 
   (void)RunCli({"stop", "--grace-period", "2000"},
                (work / "stop.log").string(), 90);

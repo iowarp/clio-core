@@ -293,7 +293,11 @@ bool IpcCpu2Cpu::RecvOut(IpcManager *ipc,
   if (archive) {
     archive->ResetBulkIndex();
     archive->msg_type_ = MsgType::kSerializeOut;
-    *archive >> (*task_ptr);
+    if (archive->refused_rc_ != 0) {
+      task_ptr->SetReturnCode(archive->refused_rc_);  // not run (#1760)
+    } else {
+      *archive >> (*task_ptr);
+    }
   } else if (!future.consumed_ && want_key != 0) {
     // want_key == 0: the task never went on the wire. The client completes
     // some tasks itself -- a GetBlob served from the SHM metadata cache or

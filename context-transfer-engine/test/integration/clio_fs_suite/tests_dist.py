@@ -11,10 +11,11 @@ import os
 import random
 import re
 import shlex
+import threading
 import time
 
 from cluster import parallel, sh
-from suite import test
+from suite import TestUnsupported, test
 
 MiB = 1 << 20
 VIS_TIMEOUT = 5.0
@@ -101,6 +102,175 @@ def t_c2o(ctx):
                         f'writer node{w} closed: {info}')
         ctx.note(f'v{v} node{i} needed {dt:.2f}s (first read: '
                  f'{r.get("ret") or r.get("err")})')
+
+
+@test('xnode_open_reader_sees_changes', 'dist', min_nodes=2)
+def t_open_reader(ctx):
+  """A file that stays open on one node, with its pages in the kernel's
+  cache, is overwritten in place, grown, cut and regrown on another. After
+  each close there the open descriptor reads the new bytes: the kernel no
+  longer notices by itself (#1814), the filesystem has to say so. The second
+  round's reader has the file open for writing as well and wrote to it."""
+  size = 2 * MiB
+  bad = []
+  for writes in (False, True):
+    p = ctx.p(f'held{int(writes)}')
+    ctx.ok(0, 'write_file', path=p, size=size, seed=1)
+    h = ctx.ok(1, 'open', path=p, flags='rw' if writes else 'r')
+
+    def look(step, off, length, seed):
+      for _ in range(2):  # from the filesystem, then from the cache
+        m = ctx.ok(1, 'fpread_verify', h=h, off=off, length=length, seed=seed)
+        if m:
+          bad.append((step, 'own writes' if writes else 'read only', m))
+
+    look('first', 0, size, 1)
+    if writes:
+      ctx.ok(1, 'fpwrite', h=h, off=MiB, length=5000, seed=7)
+      ctx.ok(1, 'fsync', h=h)
+      look('own', MiB, 5000, 7)
+    for v in range(2, 12):
+      w = ctx.ok(0, 'open', path=p, flags='rw')
+      ctx.ok(0, 'fpwrite', h=w, off=100, length=MiB // 2, seed=v)
+      ctx.ok(0, 'close', h=w)
+      look(f'overwrite {v}', 100, MiB // 2, v)
+    if writes:
+      look('own after others', MiB, 5000, 7)
+    w = ctx.ok(0, 'open', path=p, flags='rw')
+    ctx.ok(0, 'fpwrite', h=w, off=size, length=10000, seed=20)
+    ctx.ok(0, 'close', h=w)
+    look('grown', size, 10000, 20)
+    ctx.ok(0, 'truncate', path=p, size=1000)
+    st = ctx.ok(1, 'fstat', h=h)['size']
+    if st != 1000:
+      bad.append(('cut', st))
+    ctx.ok(0, 'truncate', path=p, size=size)
+    got = ctx.ok(1, 'fpread_hex', h=h, off=4096, length=8192)
+    if got.strip('0') or len(got) != 2 * 8192:
+      bad.append(('regrown', got[:32], len(got)))
+    ctx.ok(1, 'close', h=h)
+  ctx.check(not bad, f'an open file showed old bytes: {bad[:4]}')
+
+
+@test('xnode_read_after_write_shared', 'dist', min_nodes=2)
+def t_read_after_write_shared(ctx):
+  """Two nodes have a file open for writing, and one of them holds writes of
+  it that it has not synced. A write the other one makes and gets back is
+  what the first one reads right after, though no node has synced it: the
+  page's owner may still hold it in its cache (#1815)."""
+  pages, rounds = 200, 8  # one round alone missed the bug 1 time in 4
+  bad = []
+  for rnd in range(rounds):
+    p = ctx.p(f'raw{rnd}')
+    ctx.ok(1, 'write_file', path=p, size=0, seed=1)
+    ctx.ok(1, 'truncate', path=p, size=(pages + 1) * MiB)
+    mine = ctx.ok(1, 'open', path=p, flags='rw')
+    ctx.ok(1, 'fpwrite', h=mine, off=pages * MiB, length=5000, seed=3)
+    w = ctx.ok(0, 'open', path=p, flags='rw')
+    rd = ctx.ok(1, 'open', path=p, flags='rw')
+    for i in range(pages):
+      off = i * MiB + 8192
+      ctx.ok(0, 'fpwrite', h=w, off=off, length=49152, seed=100 + i)
+      m = ctx.ok(1, 'fpread_verify', h=rd, off=off, length=49152, seed=100 + i)
+      if m:
+        bad.append((rnd, i, m))
+      ctx.ok(1, 'fpwrite', h=mine, off=pages * MiB, length=5000, seed=4 + i)
+    for h, node in ((w, 0), (rd, 1), (mine, 1)):
+      ctx.ok(node, 'close', h=h)
+  ctx.check(not bad, f'{len(bad)} of {rounds * pages} completed writes were '
+                     f'not seen by the other node: {bad[:3]}')
+
+
+@test('xnode_own_writes_survive_page_drops', 'dist', min_nodes=2)
+def t_own_writes_survive_page_drops(ctx):
+  """Another node keeps writing other pages of a file, so this node's mount
+  keeps dropping the file's cached pages. A drop that hits a page whose write
+  is still on its way must not leave the old bytes in the cache (#1814)."""
+  p = ctx.p('own')
+  pages, secs = 16, 40
+  ctx.ok(0, 'write_file', path=p, size=4 * pages * 4096, seed=1)
+  out = {}
+
+  def spin():
+    time.sleep(2)  # the first opens come first: they go through the cache
+    out['others'] = ctx.ok(1, 'spin_pages', path=p, first=2 * pages,
+                           count=pages, secs=secs - 4, timeout=secs + 60)
+
+  t = threading.Thread(target=spin)
+  t.start()
+  r = ctx.ok(0, 'reread_own', path=p, secs=secs, pages=pages,
+             timeout=secs + 60)
+  t.join()
+  ctx.note(f'{r["writes"]} own writes, {out.get("others")} by the other node, '
+           f'{r["n_old"]} read back old for a moment')
+  ctx.check(out.get('others', 0) > 0, 'the other node wrote nothing')
+  ctx.check(not r['reader_errors'], f'readers failed: {r}')
+  ctx.check(not r['stuck'], f'completed writes stayed invisible to their own '
+                            f'node: {r}')
+
+
+@test('xnode_writers_share_a_page', 'dist', min_nodes=2)
+def t_writers_share_a_page(ctx):
+  """Every node keeps overwriting its own 64-byte records of the same two
+  pages. No completed write may be undone by a neighbour's, and each node
+  sees its own at once; at the end every node reads everybody's last ones."""
+  n, secs = len(ctx.hosts), 30
+  for rnd in range(3):
+    p = ctx.p(f'page{rnd}')
+    ctx.ok(0, 'write_file', path=p, size=2 * 4096, seed=1)
+    out = {}
+
+    def write(i):
+      out[i] = ctx.ok(i, 'share_page', path=p, who=i, n=n, secs=secs,
+                      seed=rnd, timeout=secs + 60)
+    ctx.each(write)
+    last = [[i, rec, gen] for i in out for rec, gen in out[i]['last']]
+    ctx.note(f'writes {[out[i]["writes"] for i in sorted(out)]}, read back '
+             f'old for a moment {[out[i]["n_old"] for i in sorted(out)]}')
+    for i in range(n):
+      ctx.check(not out[i]['reader_errors'], f'readers failed on node{i}')
+      ctx.check(not out[i]['stuck'], f'completed writes stayed invisible to '
+                                     f'their own node{i}: {out[i]["stuck"]}')
+      bad = ctx.ok(i, 'check_shared_page', path=p, last=last)
+      ctx.check(not bad, f'node{i} misses {len(bad)} of {len(last)} last '
+                         f'writes [writer, record, write, found]: {bad[:6]}')
+
+
+@test('xnode_mapped_writers', 'dist', min_nodes=2)
+def t_mapped_writers(ctx):
+  """Every node stores into its own pages of one file through a shared mapping
+  and msyncs, while the others' stores keep dropping its cached pages. No
+  synced store may be lost.
+
+  Stores of two nodes into the same page are only noted: the kernel writes
+  whole pages back, so the later one takes the page, as on any filesystem
+  without a page lock across nodes."""
+  n, secs = len(ctx.hosts), 30
+  for by_page in (True, False):
+    p, pages = ctx.p(f'map{int(by_page)}'), 4 * n if by_page else 2
+    ctx.ok(0, 'write_file', path=p, size=pages * 4096, seed=1)
+    out = {}
+
+    def store(i):
+      out[i] = ctx.ok(i, 'share_mapped', path=p, who=i, n=n, secs=secs,
+                      pages=pages, by_page=by_page, timeout=secs + 60)
+    ctx.each(store)
+    last = [[i, rec, gen] for i in out for rec, gen in out[i]['last']]
+    bad = {i: ctx.ok(i, 'check_shared_page', path=p, last=last)
+           for i in range(n)}
+    ctx.note(f'{"own pages" if by_page else "same pages"}: stores '
+             f'{[out[i]["writes"] for i in range(n)]}, read back old for a '
+             f'moment {[out[i]["n_old"] for i in range(n)]}, last stores '
+             f'missing {[len(bad[i]) for i in range(n)]} of {len(last)}')
+    if not by_page:
+      continue
+    for i in range(n):
+      ctx.check(not out[i]['reader_errors'], f'readers failed on node{i}')
+      ctx.check(not out[i]['stuck'], f'synced stores stayed invisible to '
+                                     f'their own node{i}: {out[i]["stuck"]}')
+      ctx.check(not bad[i], f'node{i} misses {len(bad[i])} of {len(last)} last '
+                            f'stores [writer, record, store, found]: '
+                            f'{bad[i][:6]}')
 
 
 @test('xnode_unlink_rename_visible', 'dist', min_nodes=2)
@@ -355,20 +525,26 @@ def t_excl_race(ctx):
               f'round {rnd}: loser errors {losers}')
 
 
-@test('xnode_shared_ocreat_race', 'dist', min_nodes=2)
+@test('xnode_shared_ocreat_race', 'dist', min_nodes=2, timeout=1800)
 def t_shared_ocreat(ctx):
   """IO500 ior-hard's open (#1461): 16 processes on every node
   open(O_RDWR|O_CREAT) one new name at once, 40 rounds. Every open must
-  succeed and every process on every node must get the same inode."""
+  succeed and every process on every node must get the same inode.
+  CLIO_SUITE_OCREAT_ROUNDS raises the count: the race that failed one run in
+  93 of the benchmark needs thousands of opens to show.
+  CLIO_SUITE_OCREAT_LOAD: processes per node writing at the same time."""
   d = ctx.p('oc')
   ctx.ok(0, 'mkdir', path=d)
   n = len(ctx.hosts)
   _vis(ctx, n - 1, lambda: (ctx.call(n - 1, 'exists', path=d).get('ret'),
                             None), 'mkdir')
-  rounds, procs = 40, 16
+  rounds, procs = int(os.environ.get('CLIO_SUITE_OCREAT_ROUNDS', '40')), 16
+  load = int(os.environ.get('CLIO_SUITE_OCREAT_LOAD', '0'))
+  gap = 0.4 if rounds <= 40 or load else 0.15
   start = time.time() + 5.0
   rs = ctx.all_nodes('shared_ocreat', dirpath=d, rounds=rounds, procs=procs,
-                     start_at=start, timeout=300)
+                     start_at=start, gap_s=gap, load=load,
+                     timeout=600 + rounds * gap)
   bad = [(i, r.get('err')) for i, r in enumerate(rs) if not r.get('ok')]
   ctx.check(not bad, f'shared_ocreat failed: {bad}')
   rets = [r['ret'] for r in rs]
@@ -383,6 +559,50 @@ def t_shared_ocreat(ctx):
       split.append((rnd, sorted(str(s) for s in seen)))
   ctx.check(not split, f'rounds where processes saw different inodes: '
                        f'{split[:5]}')
+
+
+@test('xnode_ocreat_sees_the_name', 'dist', min_nodes=2, timeout=600)
+def t_ocreat_sees_the_name(ctx):
+  """A file is being created by one node: its name is stored, but the other
+  nodes have not been told. open(O_CREAT) of that name on another node opens
+  the file; from then on that node must find the name. It did not, for as
+  long as the news took to reach it (12 s once, on a node that was stalled):
+  one of 64 processes of IO500's ior-hard then failed with ENOENT."""
+  d = ctx.p('seen')
+  ctx.ok(0, 'mkdir', path=d)
+  n = len(ctx.hosts)
+  _vis(ctx, n - 1, lambda: (ctx.call(n - 1, 'exists', path=d).get('ret'),
+                            None), 'mkdir')
+  tmp = f'{ctx.cl.local_root}/ocreat_seen'
+  py = ('import os, sys, time; p = sys.argv[1]; t = time.time(); '
+        'os.close(os.open(p, os.O_RDWR | os.O_CREAT, 0o644)); '
+        'took = time.time() - t; os.stat(p); print("ok %.1f" % took)')
+  bad, held = [], 0
+  for o in range(n):  # the directory's home is one of them, and sees it anyway
+    c, p = (o + 1) % n, f'{d}/f{o}'
+    ctx.ok(c, 'sh', cmd=f'rm -f {tmp}')
+    ctx.check(not ctx.ok(o, 'exists', path=p), f'{p} exists already')
+    parallel(lambda h: ctx.cl.hold_creates(h, 'untold'), ctx.hosts)
+    try:
+      ctx.ok(c, 'sh', cmd=f"setsid nohup bash -c 'touch {p}; echo $? > {tmp}' "
+                          f"> /dev/null 2>&1 < /dev/null &")
+      time.sleep(1)
+      early = ctx.ok(c, 'sh', cmd=f'cat {tmp}')
+      # Well within the lease of the other node's copy (10 s).
+      free = threading.Timer(3, lambda: parallel(
+          lambda h: ctx.cl.hold_creates(h, None), ctx.hosts))
+      free.start()
+      r = ctx.ok(o, 'sh', cmd=f"python3 -c '{py}' {p}")
+      free.join()
+    finally:
+      parallel(lambda h: ctx.cl.hold_creates(h, None), ctx.hosts)
+    held += early['rc'] != 0
+    ctx.note(f'node{o} opens what node{c} creates: rc {r["rc"]} '
+             f'{(r.get("out") or "").strip()[-160:]}')
+    if r['rc'] != 0:
+      bad.append(f'node{o}: {(r.get("err") or r.get("out") or "")[-300:]}')
+  ctx.check(held, 'no create was held: the test itself')
+  ctx.check(not bad, f'opened with O_CREAT, then not found: {bad}')
 
 
 def _unlink_then_ocreat(ctx, sub, busy, overlap=False):
@@ -1214,3 +1434,204 @@ def t_job_shared_write(ctx):
     if r['nbad']:
       wrong.append((reader, as_node, r['nbad'], r['bad']))
   ctx.check(not wrong, f'records read back wrong: {wrong}')
+
+
+@test('xnode_truncate_fences_unpublished_end', 'dist', min_nodes=2)
+def t_trunc_fences_unpublished_end(ctx):
+  """Issue #1662. Node B writes a file and keeps it open (its end not yet
+  published at the home); node A truncates it; then B closes. A write whose
+  pwrite(2) returned before the truncate is ordered before it: the file must
+  keep the truncated size, with nothing past the cut (and a later extension
+  must read zeros there, not B's old bytes). A write B makes AFTER the
+  truncate -- sparse, past a hole -- must keep its growth and its data."""
+  import hashlib
+  from agent import pattern
+  a, b = 0, 1
+  big = 8 * MiB
+
+  def expect(i, p, want, what):
+    wsha = hashlib.sha256(want).hexdigest()
+
+    def f():
+      r = ctx.ok(i, 'sha256', path=p, timeout=300)
+      if r['sha256'] == wsha:
+        return True, None
+      return False, f'size {r["size"]} (want {len(want)})'
+    done, info, _ = ctx.eventually(f, timeout=VIS_TIMEOUT)
+    ctx.check(done, f'{what}: node{i} reads {info} or wrong bytes')
+
+  # Rounds 0/1: every byte of B's write predates the truncate (round 0
+  # lets B's pages land first; round 1 truncates while they may still be
+  # buffered on B). The cut is inside a page.
+  for rnd, settle in enumerate((2.0, 0.0)):
+    p = ctx.p(f'tf{rnd}')
+    keep = MiB + MiB // 2 + 123
+    h = ctx.ok(b, 'open', path=p, flags='wc')
+    ctx.ok(b, 'fpwrite', h=h, off=0, length=big, seed=3 + rnd, timeout=300)
+    time.sleep(settle)
+    ctx.ok(a, 'truncate', path=p, size=keep)
+    ctx.ok(b, 'close', h=h)
+    want = pattern(3 + rnd, 0, keep)
+    for i in (a, b):
+      st = ctx.ok(i, 'stat', path=p)
+      ctx.check(st['size'] == keep,
+                f'round {rnd}: node{i} sees size {st["size"]} after the '
+                f'truncate to {keep} and node{b}\'s close (regrown)')
+      expect(i, p, want, f'round {rnd} after close')
+    # Extend from A: the cut must read as zeros, not B's old bytes.
+    ext = 3 * MiB
+    h2 = ctx.ok(a, 'open', path=p, flags='w')
+    ctx.ok(a, 'fpwrite', h=h2, off=ext, length=1000, seed=9)
+    ctx.ok(a, 'close', h=h2)
+    want2 = want + bytes(ext - keep) + pattern(9, ext, 1000)
+    for i in (a, b):
+      expect(i, p, want2, f'round {rnd} after extending past the cut')
+
+  # Rounds 3/4: A cuts inside a page; then B writes a few bytes past the
+  # cut in that same page, and publishes them with fsync (3) or close (4).
+  # They were written after the truncate: they and the size stay.
+  for rnd, sync in ((3, True), (4, False)):
+    p = ctx.p(f'tf{rnd}')
+    keep = MiB + MiB // 2 + 123
+    off = keep + 77
+    h = ctx.ok(b, 'open', path=p, flags='wc')
+    ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=7, timeout=300)
+    ctx.ok(a, 'truncate', path=p, size=keep)
+    ctx.ok(b, 'fpwrite', h=h, off=off, length=100, seed=8)
+    if sync:
+      ctx.ok(b, 'fsync', h=h)
+    else:
+      ctx.ok(b, 'close', h=h)
+    want = pattern(7, 0, keep) + bytes(off - keep) + pattern(8, off, 100)
+    for i in (a, b):
+      st = ctx.ok(i, 'stat', path=p)
+      ctx.check(st['size'] == off + 100,
+                f'round {rnd}: node{i} sees size {st["size"]}, want '
+                f'{off + 100} (bytes written after the truncate, inside its '
+                f'page, were dropped)')
+      expect(i, p, want, f'round {rnd}')
+    if sync:
+      ctx.ok(b, 'close', h=h)
+
+  # Round 2: B writes after the truncate, sparse (a hole, then data at
+  # 10 MiB): its growth and bytes stay.
+  p = ctx.p('tf2')
+  h = ctx.ok(b, 'open', path=p, flags='wc')
+  ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=5, timeout=300)
+  ctx.ok(a, 'truncate', path=p, size=1000)
+  far = 10 * MiB
+  ctx.ok(b, 'fpwrite', h=h, off=far, length=1000, seed=6)
+  ctx.ok(b, 'close', h=h)
+  want = pattern(5, 0, 1000) + bytes(far - 1000) + pattern(6, far, 1000)
+  for i in (a, b):
+    st = ctx.ok(i, 'stat', path=p)
+    ctx.check(st['size'] == far + 1000,
+              f'round 2: node{i} sees size {st["size"]}, want {far + 1000} '
+              f'(a write after the truncate lost its growth)')
+    expect(i, p, want, 'round 2')
+
+
+@test('truncate_fails_when_writer_cannot_land', 'dist', min_nodes=2)
+def t_trunc_fails_when_writer_cannot_land(ctx):
+  """Issue #1662: before it cuts, a truncate has each node with a write
+  handle open on the file land the writes it buffered. A live node that
+  cannot (here held by a test hook) fails the truncate with EIO and leaves
+  the file as it was, since a page it lands later would survive the cut.
+  Once it can, the truncate succeeds."""
+  if os.environ.get('CLIO_FS_SUITE_SHM_CACHE', '1') == '0':
+    raise TestUnsupported('without the shm cache no node buffers writes')
+  a, b = 0, 1
+  p = ctx.p('tfl')
+  size = 4 * MiB
+  ctx.ok(a, 'write_file', path=p, size=size, seed=11, fsync=True)
+  h = ctx.ok(b, 'open', path=p, flags='w')
+  ctx.ok(b, 'fpwrite', h=h, off=0, length=MiB, seed=12)
+  bh = ctx.hosts[b]
+  ctx.cl.hold_land(bh, True)
+  try:
+    t0 = time.time()
+    r = ctx.call(a, 'truncate', path=p, size=1000, timeout=180)
+    dt = time.time() - t0
+    ctx.metrics['failed_truncate_s'] = round(dt, 1)
+    ctx.check(not r['ok'] and 'Errno 5' in str(r),
+              f'truncate while node{b} could not land its writes: want '
+              f'EIO, got {r}')
+    st = ctx.ok(a, 'stat', path=p)
+    ctx.check(st['size'] == size,
+              f'the failed truncate changed the size to {st["size"]}')
+  finally:
+    ctx.cl.hold_land(bh, False)
+  r = ctx.call(a, 'truncate', path=p, size=1000, timeout=180)
+  ctx.check(r['ok'], f'truncate after the hold was released: {r}')
+  ctx.ok(b, 'close', h=h)
+  for i in (a, b):
+    st = ctx.ok(i, 'stat', path=p)
+    ctx.check(st['size'] == 1000, f'node{i} sees size {st["size"]}, want 1000')
+
+
+@test('truncate_fence_probe_failure', 'dist', min_nodes=2)
+def t_trunc_fence_probe_failure(ctx):
+  """Issue #1662: a size raise published after another node's truncate is
+  checked against the pages that survived it. When those pages cannot be
+  probed (here a test hook), the raise must fail with EIO and leave the
+  size alone -- not report success with the written bytes cut off. While it
+  fails, every fsync reports it; once it can work, the next fsync succeeds.
+  A close that fails reports it too, and the writer's node then publishes
+  the size by itself: the other node sees the bytes with no further call."""
+  import hashlib
+  from agent import pattern
+  from suite import TestUnsupported
+  if ctx.cl.fs_backend != 'shm_hash':
+    raise TestUnsupported('only shm_hash publishes sizes after the write')
+  a, b = 0, 1
+  keep = MiB + MiB // 2 + 123
+  off = 5 * MiB
+  want = pattern(21, 0, keep) + bytes(off - keep) + pattern(22, off, 1000)
+  wsha = hashlib.sha256(want).hexdigest()
+
+  def arm(on):
+    for host in ctx.hosts:
+      ctx.cl.fail_probe(host, on)
+
+  def expect_eio(op, h, p, what):
+    r = ctx.call(b, op, h=h, timeout=180)
+    ctx.check(not r['ok'] and 'Errno 5' in str(r),
+              f'{what} while no page could be probed: want EIO, got {r}')
+    st = ctx.ok(a, 'stat', path=p)
+    ctx.check(st['size'] == keep, f'{what} failed but changed the size to '
+              f'{st["size"]}, want {keep}')
+
+  def expect_bytes(i, p, what):
+    def f():
+      r = ctx.ok(i, 'sha256', path=p, timeout=300)
+      return r['sha256'] == wsha, r['size']
+    done, size, _ = ctx.eventually(f, timeout=2 * VIS_TIMEOUT)
+    ctx.check(done, f'{what}: node{i} reads size {size} (want {len(want)}) '
+              f'or wrong bytes')
+
+  for closing in (False, True):
+    p = ctx.p(f'tpf{int(closing)}')
+    h = ctx.ok(b, 'open', path=p, flags='wc')
+    ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=21, timeout=300)
+    ctx.ok(a, 'truncate', path=p, size=keep)
+    arm(True)
+    try:
+      ctx.ok(b, 'fpwrite', h=h, off=off, length=1000, seed=22)
+      if closing:
+        expect_eio('close', h, p, 'close')
+      else:
+        expect_eio('fsync', h, p, 'the first fsync')
+        expect_eio('fsync', h, p, 'the second fsync')
+    finally:
+      arm(False)
+    if not closing:
+      ctx.ok(b, 'fsync', h=h, timeout=180)
+      st = ctx.ok(a, 'stat', path=p)
+      ctx.check(st['size'] == len(want), f'fsync succeeded but node{a} sees '
+                f'size {st["size"]}, want {len(want)}')
+    # After the failed close: node a first, with nothing done on node b.
+    for i in (a, b):
+      expect_bytes(i, p, 'after the failed close' if closing
+                   else 'after the retried fsync')
+    if not closing:
+      ctx.ok(b, 'close', h=h)

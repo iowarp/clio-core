@@ -122,11 +122,11 @@ def t_readdir_during_create(ctx):
 @test('dirs_rmdir_create_race', 'dirs', min_nodes=2, timeout=1800)
 def t_rmdir_create_race(ctx):
   """rmdir on one node races a create inside the directory on another, over
-  200 directories visited in different random orders, so the two sides
+  2000 directories visited in different random orders, so the two sides
   collide throughout.  Exactly one side wins each directory: the create
   (rmdir fails ENOTEMPTY) or the rmdir (the create fails) -- never both,
   which would leave a file in a directory that no longer exists."""
-  dirs = [ctx.p(f'race{r}') for r in range(200)]
+  dirs = [ctx.p(f'race{r}') for r in range(2000)]
   for d in dirs:
     ctx.ok(0, 'mkdir', path=d)
 

@@ -118,7 +118,7 @@ jobs:
           [
             {"phase":"unit","arch":"amd64","os":"ubuntu-24.04","site":"ubu-24.amd64.unit","flag":"unit","apt":"","cmake_args":"-DCLIO_CORE_ENABLE_LLAMA=ON","labels":"","extract":""},
             {"phase":"unit","arch":"arm64","os":"ubuntu-24.04-arm","site":"ubu-24.arm64.unit","flag":"unit","apt":"","cmake_args":"-DCLIO_CORE_ENABLE_LLAMA=ON","labels":"","extract":""},
-            {"phase":"fuse","arch":"amd64","os":"ubuntu-24.04","site":"ubu-24.amd64.fuse","flag":"fuse","apt":"libfuse3-dev fuse3","pkgconfig":"/usr/lib/x86_64-linux-gnu/pkgconfig","cmake_args":"-DCLIO_CTE_ENABLE_FUSE_ADAPTER=ON -DCLIO_CTE_ENABLE_FILESYSTEM=ON","labels":"fuse|adapter","exclude_labels":"docker|copy_workspace|integration","extract":"*/context-transfer-engine/adapter/* */context-transfer-engine/filesystem/*","cdash_scope":"context-transfer-engine/adapter"},
+            {"phase":"fuse","arch":"amd64","os":"ubuntu-24.04","site":"ubu-24.amd64.fuse","flag":"fuse","apt":"libfuse3-dev fuse3","pkgconfig":"/usr/lib/x86_64-linux-gnu/pkgconfig","cmake_args":"-DCLIO_CTE_ENABLE_FUSE_ADAPTER=ON","labels":"fuse|adapter","exclude_labels":"docker|copy_workspace|integration","extract":"*/context-transfer-engine/adapter/* */context-transfer-engine/hash_fs/* */context-transfer-engine/generic_fs/*","cdash_scope":"context-transfer-engine/adapter"},
             {"phase":"cae","arch":"amd64","os":"ubuntu-24.04","site":"ubu-24.amd64.cae","flag":"cae","apt":"pkg-config libavformat-dev libavcodec-dev libavutil-dev libswscale-dev","pkgconfig":"/usr/lib/x86_64-linux-gnu/pkgconfig","cmake_args":"-DCLIO_CORE_ENABLE_CAE=ON -DCLIO_CORE_ENABLE_HDF5=ON -DCLIO_CAE_ENABLE_VIDEO=ON -DCLIO_CAE_BUILD_H5FFMPEG_PLUGIN=ON","labels":"cae","extract":"*/context-assimilation-engine/*","cdash_scope":"context-assimilation-engine"},
             {"phase":"cee","arch":"amd64","os":"ubuntu-24.04","site":"ubu-24.amd64.cee","flag":"cee","apt":"","cmake_args":"-DCLIO_CORE_ENABLE_CEE=ON","labels":"cee","extract":"*/context-exploration-engine/*","cdash_scope":"context-exploration-engine"},
             {"phase":"prediction","arch":"amd64","os":"ubuntu-24.04","site":"ubu-24.amd64.prediction","flag":"prediction","apt":"python3-venv","cmake_args":"","labels":"prediction_e2e|bdev","extract":"*/hw_failure_monitor/* */context-transport-primitives/introspect/src/system_info.cc */context-runtime/modules/bdev/*","cdash_scope":"context-runtime/modules/bdev context-transport-primitives/introspect/src/system_info.cc"}
@@ -194,6 +194,7 @@ jobs:
           # filter, so the script excludes every other component). Unset phases
           # keep whole-build CDash coverage.
           PHASE_CDASH_KEEP: ${{ matrix.cdash_scope }}
+          CDASH_BUILD_NAME_PREFIX: ${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}
           PKG_CONFIG_PATH: ${{ matrix.pkgconfig }}
         run: |
           ./CI/calculate_coverage.sh --build --run-ctest --clean --site ${{ matrix.site }}
@@ -490,6 +491,9 @@ jobs:
           bash CI/retry.sh sudo apt-get update
           bash CI/retry.sh sudo apt-get install -y clang llvm libhdf5-dev
       - name: Build and test with ${{ matrix.sanitizer }}
+        env:
+          CDASH_BUILD_NAME_PREFIX: ${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}
+          CDASH_BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         run: |
           chmod +x CI/ci-deps.sh CI/run_sanitizers.sh
           # Dependencies only. Without the flag this also builds the whole

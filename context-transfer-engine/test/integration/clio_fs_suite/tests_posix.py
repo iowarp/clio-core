@@ -297,6 +297,45 @@ def t_hardlinks(ctx):
   ctx.err(0, 'link', ['EPERM', 'EISDIR'], src=ctx.p('d'), dst=ctx.p('dl'))
 
 
+@test('hardlink_attrs_agree', 'posix', max_nodes=1)
+def t_hardlink_attrs(ctx):
+  """A change through one hard link shows at once under the others, though
+  the kernel caches attributes per name; also after a rename."""
+  a, b, c = ctx.p('a'), ctx.p('b'), ctx.p('d', 'c')
+  ctx.ok(0, 'mkdir', path=ctx.p('d'))
+  ctx.ok(0, 'write_file', path=a, size=100, seed=1)
+
+  def agree(what, names, **want):
+    """Every name's stat has the wanted fields."""
+    sts = [ctx.ok(0, 'stat', path=n) for n in names]
+    for n, st in zip(names, sts):
+      for k, v in want.items():
+        ctx.check(st[k] == v, f'{what}: {k} of {n} is {st[k]}, not {v}')
+
+  for i in range(20):
+    ctx.ok(0, 'link', src=a, dst=b)
+    agree(f'round {i} link', (a, b), nlink=2)
+    ctx.ok(0, 'link', src=b, dst=c)
+    agree(f'round {i} second link', (a, b, c), nlink=3)
+    ctx.ok(0, 'write_file', path=c, size=5000 + i, seed=i, flags='w')
+    agree(f'round {i} write', (a, b, c), size=5000 + i)
+    v = ctx.ok(0, 'verify_file', path=a, size=5000 + i, seed=i)
+    ctx.check(v['ok'], f'round {i}: data under another name: {v}')
+    ctx.ok(0, 'chmod', path=b, mode=0o600 + i % 2 * 0o40)
+    agree(f'round {i} chmod', (a, b, c), perm=0o600 + i % 2 * 0o40)
+    ctx.ok(0, 'truncate', path=a, size=7)
+    agree(f'round {i} truncate', (a, b, c), size=7)
+    ctx.ok(0, 'rename', src=ctx.p('d'), dst=ctx.p('e'))
+    e = ctx.p('e', 'c')
+    ctx.ok(0, 'truncate', path=a, size=9)
+    agree(f'round {i} directory renamed', (a, b, e), size=9)
+    ctx.ok(0, 'rename', src=ctx.p('e'), dst=ctx.p('d'))
+    ctx.ok(0, 'unlink', path=b)
+    agree(f'round {i} unlink', (a, c), nlink=2)
+    ctx.ok(0, 'unlink', path=c)
+    agree(f'round {i} last unlink', (a,), nlink=1)
+
+
 @test('symlinks', 'posix', max_nodes=1)
 def t_symlinks(ctx):
   """symlink/readlink/lstat, follow through, dangling, dir symlink."""
@@ -620,6 +659,26 @@ def t_fsx(ctx):
   run_fsx(ctx, nodes=[0], ops=3000, seed=1234, maxlen=6 * MiB)
 
 
+@test('holes_shared_random', 'posix', max_nodes=1, timeout=1800)
+def t_holes_shared(ctx):
+  """Processes write random unaligned ranges of files that start as one
+  hole, sharing pages, with reads, page drops, mmap stores, truncates, a
+  link and a rename: a written byte never reads back as a hole."""
+  bad = ctx.ok(0, 'hole_model', timeout=900, dirpath=ctx.p(''), procs=6,
+               rounds=8, seed=20261218)
+  ctx.check(not bad, f'{len(bad)} mismatches: {bad[:3]}')
+
+
+@test('shared_file_small_hard', 'posix', max_nodes=1, timeout=1800)
+def t_shared_small_hard(ctx):
+  """#1814: six processes write, map, drop and reread one small file. The
+  kernel must not drop a page whose write has not reached the mount: the old
+  bytes come back into the cache, and a store through a map keeps them."""
+  bad = ctx.ok(0, 'hole_model', timeout=1500, dirpath=ctx.p(''), procs=6,
+               rounds=100000, seed=20261228, size=MiB, hard=True, seconds=300)
+  ctx.check(not bad, f'{len(bad)} mismatches: {bad[:3]}')
+
+
 @test('readdir_during_mutation', 'posix', max_nodes=1)
 def t_readdir_mut(ctx):
   """Names that exist for the whole scan must appear exactly once."""
@@ -640,23 +699,50 @@ def t_readdir_mut(ctx):
     many('unlink_many', f'churn{rnd}_', 100)
 
 
+@test('renamed_open_file', 'posix', max_nodes=1)
+def t_renamed_open_file(ctx):
+  """A descriptor follows its file when the file is renamed and another one
+  takes the old name: fstat, ftruncate, read and write are the file's own."""
+  a, b = ctx.p('a'), ctx.p('b')
+  ctx.ok(0, 'write_file', path=a, size=MiB, seed=1)
+  h = ctx.ok(0, 'open', path=a, flags='rw')
+  ino = ctx.ok(0, 'fstat', h=h)['ino']
+  ctx.ok(0, 'rename', src=a, dst=b)
+  st = ctx.ok(0, 'fstat', h=h)
+  ctx.check((st['ino'], st['size']) == (ino, MiB), f'after the rename: {st}')
+  ctx.ok(0, 'write_file', path=a, size=300, seed=2)
+  st = ctx.ok(0, 'fstat', h=h)
+  ctx.check((st['ino'], st['size']) == (ino, MiB),
+            f'fstat describes the new file of that name: {st}')
+  bad = ctx.ok(0, 'fpread_verify', h=h, off=0, length=MiB, seed=1)
+  ctx.check(bad is None, f'read through the descriptor: {bad}')
+  ctx.ok(0, 'ftruncate', h=h, size=1000)
+  ctx.check(ctx.ok(0, 'fstat', h=h)['size'] == 1000, 'size after ftruncate')
+  ctx.ok(0, 'close', h=h)
+  ctx.check(ctx.ok(0, 'stat', path=b)['size'] == 1000, 'size by the new name')
+  ctx.check(ctx.ok(0, 'verify_file', path=a, size=300, seed=2)['ok'],
+            'the other file was changed')
+
+
 @test('unlinked_open_file', 'posix', max_nodes=1)
 def t_unlinked_open_file(ctx):
   """The temp-file pattern (SQLite, Python's TemporaryFile): create, write,
   unlink, then keep using the descriptor -- fstat (nlink 0, the size),
   read back, ftruncate, write, fstat again. Afterwards no hidden leftover
-  may remain in the directory."""
+  may remain in the directory. The kernel tells the mount of the last close
+  after close(2) returned, so the leftover may show for a moment."""
   d = ctx.p('tmpf')
   ctx.ok(0, 'mkdir', path=d)
   code = (
-      "import os,json; p=%r; fd=os.open(p, os.O_RDWR|os.O_CREAT, 0o600); "
+      "import os,json,time; p=%r; fd=os.open(p, os.O_RDWR|os.O_CREAT, 0o600); "
       "os.write(fd, b'x'*100000); os.unlink(p); r={}; st=os.fstat(fd); "
       "r['nlink']=st.st_nlink; r['size']=st.st_size; "
       "r['read']=len(os.pread(fd, 200000, 0)); os.ftruncate(fd, 5000); "
       "r['size_after_trunc']=os.fstat(fd).st_size; "
       "os.pwrite(fd, b'y'*10, 7000); r['size_after_write']=os.fstat(fd).st_size; "
       "r['tail']=os.pread(fd, 10, 7000).decode(); os.close(fd); "
-      "r['left']=sorted(os.listdir(%r)); print(json.dumps(r))"
+      "d=%r; [time.sleep(0.1) for _ in range(50) if os.listdir(d)]; "
+      "r['left']=sorted(os.listdir(d)); print(json.dumps(r))"
       % (f'{d}/t', d))
   r = ctx.ok(0, 'sh', cmd=f'python3 -c "{code}"', timeout=120)
   ctx.check(r['rc'] == 0, f'the unlinked open file failed: {r["err"][-400:]}')
@@ -666,3 +752,75 @@ def t_unlinked_open_file(ctx):
           'size_after_write': 7010, 'tail': 'y' * 10, 'left': []}
   bad = {k: (got.get(k), v) for k, v in want.items() if got.get(k) != v}
   ctx.check(not bad, f'unlinked open file: (got, want) {bad}')
+
+
+# A reader without a job's environment (its reads go through the page cache)
+# and a writer that looks like a rank of a job on several nodes (its writes
+# may go past the page cache, FsOpenHints). Prints what the reader saw.
+_JOB_WRITER = r'''
+import json, mmap, os, subprocess, sys, time
+p, n, rec = sys.argv[1], 1 << 20, 47008
+keep = os.open(p, os.O_RDWR | os.O_CREAT, 0o644)
+os.write(keep, b'a' * n)
+rd = os.open(p, os.O_RDONLY)
+assert os.pread(rd, n, 0) == b'a' * n
+m = mmap.mmap(rd, n, prot=mmap.PROT_READ, flags=mmap.MAP_SHARED)
+assert m[:] == b'a' * n
+child = """
+import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY)
+for line in sys.stdin:
+  off, c = line.split()
+  os.pwrite(fd, c.encode() * %d, int(off))
+  print('ok', flush=True)
+""" % rec
+env = dict(os.environ, SLURM_STEP_NUM_NODES='2', SLURM_STEP_NUM_TASKS='2',
+           SLURM_PROCID='0')
+w = subprocess.Popen([sys.executable, '-c', child, p], env=env, text=True,
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+old = {'mmap': 0, 'read': 0}
+for i in range(20):
+  off, c = 4100 + i * rec, 'bcdefghij'[i % 9]
+  w.stdin.write('%d %s\n' % (off, c)); w.stdin.flush()
+  assert w.stdout.readline() == 'ok\n'
+  want = c.encode() * rec
+  seen = m[off:off + rec] == want, os.pread(rd, rec, off) == want
+  old['mmap'] += not seen[0]
+  old['read'] += not seen[1]
+  if not all(seen) and 'first' not in old:
+    # Whose bytes are old: the kernel's, or the filesystem's? O_DIRECT
+    # passes the kernel's pages by.
+    dfd = os.open(p, os.O_RDONLY | os.O_DIRECT)
+    truth = []
+    for wait in (0, 0.2):
+      time.sleep(wait)
+      b = mmap.mmap(-1, n)
+      os.preadv(dfd, [b], 0)
+      truth.append(b[off:off + rec] == want)
+    os.close(dfd)
+    old['first'] = {'write': i, 'filesystem right': truth[0],
+                    'and 0.2 s later': truth[1],
+                    'reader then': os.pread(rd, rec, off) == want}
+w.stdin.close(); w.wait()
+print(json.dumps(old))
+'''
+
+
+@test('job_writer_seen_by_reader', 'posix', max_nodes=1)
+def t_job_writer_seen_by_reader(ctx):
+  """A program that has a file open (and mapped) sees every write another
+  program on the same node makes to it, as soon as that write returns. The
+  writer here looks like a rank of a multi-node job: a mount may send its
+  writes past the page cache that the reader reads from."""
+  import json
+  import shlex
+  bad = {}
+  for k in range(20):
+    r = ctx.ok(0, 'sh', cmd=f'python3 -c {shlex.quote(_JOB_WRITER)} '
+               f'{shlex.quote(ctx.p(f"job{k}"))}', timeout=120)
+    ctx.check(r['rc'] == 0, f'the reader or writer failed: {r["err"][-600:]}')
+    old = json.loads(r['out'].strip().splitlines()[-1])
+    if old != {'mmap': 0, 'read': 0}:
+      bad[k] = old
+  ctx.check(not bad, f'{len(bad)} of 20 files: writes (of 20) the reader did '
+                     f'not see after they returned: {bad}')

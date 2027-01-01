@@ -108,6 +108,12 @@ struct Inode {
    *  home restart look older than the copies its holders kept, and they
    *  ignored it (dirs_cache_after_home_restart). */
   clio::run::u64 push_seq_ = 0;
+  /** How often the inode passed to a container standing in for its home: such
+   *  a container adds one before its first change. Orders the records of the
+   *  two without comparing their clocks (RecordNewer). */
+  clio::run::u64 term_ = 0;
+  /** push_seq_ of the record the present term began with. */
+  clio::run::u64 term_seq_ = 0;
   /** Home: the largest size a completed push delivered to every holder.
    *  A write ending at or below it needs no push before its ack (#1452:
    *  every copy already reports at least that size). In memory only; 0
@@ -142,6 +148,9 @@ GLOBAL_CROSS_CONST clio::run::u32 kInodeRecFresh = 4u;
 /** Record flag: the link changes are counted (Inode::links_). They follow only
  *  if there are any. Records of earlier builds do not have it. */
 GLOBAL_CROSS_CONST clio::run::u32 kInodeRecLinks = 8u;
+/** Record flag: the record ends with its term (Inode::term_), after the link
+ *  changes, which are then written even if there are none. */
+GLOBAL_CROSS_CONST clio::run::u32 kInodeRecTerm = 16u;
 /** DecodeInodeRecord's writer for a record that does not name one. */
 GLOBAL_CROSS_CONST clio::run::u32 kNoRecWriter = 0xFFFFFFFFu;
 
@@ -170,32 +179,38 @@ inline std::string EncodeInodeRecord(const Inode &ino, clio::run::u64 size,
   e.U32((ino.orphan_ ? kInodeRecOrphan : 0u) |
         (ino.has_xattr_ ? kInodeRecXattr : 0u) |
         (fresh ? kInodeRecFresh : 0u) |
-        (ino.links_from_ != kLinksUncounted ? kInodeRecLinks : 0u));
+        (ino.links_from_ != kLinksUncounted ? kInodeRecLinks : 0u) |
+        (ino.term_ != 0 || ino.term_seq_ != 0 ? kInodeRecTerm : 0u));
   e.Str(ino.symlink_);
   e.U32(writer);
   e.U64(ino.parent_);
   e.Str(ino.parent_key_);
   e.U32(ino.volume_flags_);
   e.U32(ino.fold_version_);
-  // Optional on decode: older records end before one of these.
+  // Optional on decode: older records end before one of these, and older
+  // builds ignore what follows.
   e.U64(ino.push_seq_);
   e.U64(ino.birth_);
-  if (ino.links_from_ == kLinksUncounted ||
-      (ino.links_from_ == 0 && ino.links_.empty())) {
-    return p;
+  const bool termed = ino.term_ != 0 || ino.term_seq_ != 0;
+  const bool counted = ino.links_from_ != kLinksUncounted;
+  if (counted && (termed || ino.links_from_ != 0 || !ino.links_.empty())) {
+    e.U64(ino.links_from_);
+    e.U32(static_cast<clio::run::u32>(ino.links_.size()));
+    for (const LinkChanges &c : ino.links_) {
+      e.U32(c.container_);
+      e.U64(c.made_);
+      e.U64(c.removed_);
+    }
   }
-  e.U64(ino.links_from_);
-  e.U32(static_cast<clio::run::u32>(ino.links_.size()));
-  for (const LinkChanges &c : ino.links_) {
-    e.U32(c.container_);
-    e.U64(c.made_);
-    e.U64(c.removed_);
+  if (termed) {
+    e.U64(ino.term_);
+    e.U64(ino.term_seq_);
   }
   return p;
 }
 
 /**
- * Decode the end of an inode record: its link changes, if there are any.
+ * Decode the link changes of an inode record, if there are any.
  * @param d the decoder, after birth_
  * @param counted the record has kInodeRecLinks
  * @param ino receives links_ and links_from_
@@ -245,6 +260,11 @@ inline bool DecodeInodeRecord(const std::string &rec, Inode *ino,
   ino->birth_ = 0;
   if (!d.Done() && !d.U64(&ino->birth_)) return false;
   if (!DecodeLinkChanges(&d, (flags & kInodeRecLinks) != 0, ino)) return false;
+  ino->term_ = ino->term_seq_ = 0;
+  if ((flags & kInodeRecTerm) != 0 &&
+      (!d.U64(&ino->term_) || !d.U64(&ino->term_seq_))) {
+    return false;
+  }
   ino->orphan_ = (flags & kInodeRecOrphan) != 0;
   ino->has_xattr_ = (flags & kInodeRecXattr) != 0;
   if (fresh != nullptr) *fresh = (flags & kInodeRecFresh) != 0;
@@ -252,8 +272,44 @@ inline bool DecodeInodeRecord(const std::string &rec, Inode *ino,
 }
 
 /**
- * Whether an inode record was written after another: by ctime alone, which
- * every change moves forward, while an mtime can be set to anything.
+ * Whether one state of an inode is newer than another. By term first, then by
+ * the number of changes: the two may come from nodes whose clocks differ.
+ * Within one term one container at a time serves the inode, and counts. Only
+ * if both are equal by ctime, which every change moves forward (an mtime can
+ * be set to anything).
+ * @param a the inode or its record
+ * @param b another of the same inode
+ * @return true if a is the newer one
+ */
+inline bool InodeNewer(const Inode &a, const Inode &b) {
+  if (a.term_ != b.term_) return a.term_ > b.term_;
+  if (a.push_seq_ != b.push_seq_) return a.push_seq_ > b.push_seq_;
+  return a.ctime_ > b.ctime_;
+}
+
+/** @return whether the inode was changed in its present term
+ *  @param ino the inode as it is in memory */
+inline bool TermUsed(const Inode &ino) {
+  return ino.push_seq_ > ino.term_seq_;
+}
+
+/**
+ * InodeNewer for a record and the inode in memory. A term begun there in which
+ * nothing was changed does not make the inode newer than the record.
+ * @param now the record
+ * @param resident the inode in memory
+ */
+inline bool NewerThanResident(const Inode &now, const Inode &resident) {
+  if (resident.term_ != now.term_ + 1 || TermUsed(resident)) {
+    return InodeNewer(now, resident);
+  }
+  Inode before = resident;
+  before.term_ = now.term_;
+  return InodeNewer(now, before);
+}
+
+/**
+ * Whether an inode record is newer than another (InodeNewer).
  * @param a a record
  * @param b another record of the same inode; unreadable, it loses
  * @param root it is the inode of "/": one as first created loses to one that
@@ -271,7 +327,23 @@ inline bool RecordNewer(const std::string &a, const std::string &b,
   // "/" made anew while the nodes with its real record were down is not
   // newer than that record, whatever its time says.
   if (root && fa != fb) return fb;
-  return ia.ctime_ > ib.ctime_;
+  return InodeNewer(ia, ib);
+}
+
+/**
+ * Whether the home changed an inode after the state its stand-in began with,
+ * so that both changed it.
+ * @param own the home's record
+ * @param standin the stand-in's record
+ */
+inline bool ChangedOnBothSides(const std::string &own,
+                               const std::string &standin) {
+  Inode io, is;
+  clio::run::u64 size = 0;
+  clio::run::u32 writer = 0;
+  return DecodeInodeRecord(own, &io, &size, &writer, nullptr) &&
+         DecodeInodeRecord(standin, &is, &size, &writer, nullptr) &&
+         is.term_ > io.term_ && io.push_seq_ > is.term_seq_;
 }
 
 /**

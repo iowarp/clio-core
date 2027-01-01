@@ -67,23 +67,57 @@ constexpr u32 kRenameExchange = 2;
 
 }  // namespace
 
-int Fs::Lookup(u64 parent, const std::string &name, Attr *out) {
-  const int nrc = CheckName(name);
-  if (nrc != 0) return nrc;
-  std::lock_guard<NsMutex> g(mu_);
-  int rc = 0;
-  InodeEnt *pe = InodeLocked(parent, &rc);
-  if (pe == nullptr) return rc;
-  if (pe->rec.attr.type != kTypeDir) return ENOTDIR;
-  BlockEnt *b = BlockForLocked(parent, name, &rc);
-  if (b == nullptr) return rc;
+Fs::InodeEnt *Fs::FindLocked(u64 parent, const std::string &name, int *rc) {
+  *rc = CheckName(name);
+  if (*rc != 0) return nullptr;
+  InodeEnt *pe = InodeLocked(parent, rc);
+  if (pe == nullptr) return nullptr;
+  if (pe->rec.attr.type != kTypeDir) {
+    *rc = ENOTDIR;
+    return nullptr;
+  }
+  BlockEnt *b = BlockForLocked(parent, name, rc);
+  if (b == nullptr) return nullptr;
   auto it = b->rec.entries.find(name);
-  if (it == b->rec.entries.end()) return ENOENT;
-  InodeEnt *e = InodeLocked(it->second.ino, &rc);
-  if (e == nullptr) return rc == ENOENT ? EIO : rc;  // a name without inode
-  e->lookups++;
-  *out = e->rec.attr;
-  return 0;
+  if (it == b->rec.entries.end()) {
+    *rc = ENOENT;
+    return nullptr;
+  }
+  InodeEnt *e = InodeLocked(it->second.ino, rc);
+  if (e == nullptr && *rc == ENOENT) *rc = EIO;  // a name without inode
+  return e;
+}
+
+Fs::InodeEnt *Fs::ResolveLocked(const std::string &path, int *rc) {
+  InodeEnt *e = InodeLocked(kRootIno, rc);
+  for (size_t at = 0; e != nullptr && at < path.size();) {
+    const size_t end = std::min(path.find('/', at), path.size());
+    if (end > at) {
+      e = FindLocked(e->rec.attr.ino, path.substr(at, end - at), rc);
+    }
+    at = end + 1;
+  }
+  return e;
+}
+
+int Fs::Lookup(u64 parent, const std::string &name, Attr *out, bool cached) {
+  return ReadLocked(cached, [&] {
+    int rc = 0;
+    InodeEnt *e = FindLocked(parent, name, &rc);
+    if (e == nullptr) return rc;
+    e->lookups++;
+    *out = e->rec.attr;
+    return 0;
+  });
+}
+
+int Fs::Resolve(const std::string &path, Attr *out, bool cached) {
+  return ReadLocked(cached, [&] {
+    int rc = 0;
+    InodeEnt *e = ResolveLocked(path, &rc);
+    if (e != nullptr) *out = e->rec.attr;
+    return rc;
+  });
 }
 
 void Fs::Forget(u64 ino, u64 n) {
@@ -100,13 +134,13 @@ void Fs::Forget(u64 ino, u64 n) {
   }
 }
 
-int Fs::GetAttr(u64 ino, Attr *out) {
-  std::lock_guard<NsMutex> g(mu_);
-  int rc = 0;
-  InodeEnt *e = InodeLocked(ino, &rc);
-  if (e == nullptr) return rc;
-  *out = e->rec.attr;
-  return 0;
+int Fs::GetAttr(u64 ino, Attr *out, bool cached) {
+  return ReadLocked(cached, [&] {
+    int rc = 0;
+    InodeEnt *e = InodeLocked(ino, &rc);
+    if (e != nullptr) *out = e->rec.attr;
+    return rc;
+  });
 }
 
 int Fs::TryCreate(u64 parent, const std::string &name, u32 type, u32 mode,
@@ -425,15 +459,33 @@ int Fs::TrySetXattr(u64 ino, const std::string &name,
   return LogApplyLocked(&r);
 }
 
-int Fs::GetXattr(u64 ino, const std::string &name, std::string *value) {
-  std::lock_guard<NsMutex> g(mu_);
-  int rc = 0;
-  InodeEnt *e = InodeLocked(ino, &rc);
-  if (e == nullptr) return rc;
-  auto it = e->rec.xattrs.find(name);
-  if (it == e->rec.xattrs.end()) return ENODATA;
+namespace {
+/** @return 0 with *value set, or ENODATA */
+int FindXattr(const InodeRec &rec, const std::string &name,
+              std::string *value) {
+  auto it = rec.xattrs.find(name);
+  if (it == rec.xattrs.end()) return ENODATA;
   *value = it->second;
   return 0;
+}
+}  // namespace
+
+int Fs::GetXattr(u64 ino, const std::string &name, std::string *value,
+                 bool cached) {
+  return ReadLocked(cached, [&] {
+    int rc = 0;
+    InodeEnt *e = InodeLocked(ino, &rc);
+    return e != nullptr ? FindXattr(e->rec, name, value) : rc;
+  });
+}
+
+int Fs::GetXattrAt(const std::string &path, const std::string &name,
+                   std::string *value, bool cached) {
+  return ReadLocked(cached, [&] {
+    int rc = 0;
+    InodeEnt *e = ResolveLocked(path, &rc);
+    return e != nullptr ? FindXattr(e->rec, name, value) : rc;
+  });
 }
 
 int Fs::ListXattr(u64 ino, std::string *names) {
@@ -479,6 +531,28 @@ int Fs::Open(u64 ino, int flags) {
     }
   }
   return 0;
+}
+
+int Fs::OpenPath(const std::string &path, int flags, u32 mode, u32 uid,
+                 u32 gid, Attr *out) {
+  const size_t cut = path.rfind('/');
+  if (cut == std::string::npos || cut + 1 == path.size()) return EINVAL;
+  const std::string name = path.substr(cut + 1);
+  Attr dir;
+  int rc = Resolve(path.substr(0, cut), &dir);
+  if (rc != 0) return rc;
+  if (dir.type != kTypeDir) return ENOTDIR;
+  if ((flags & O_CREAT) != 0) {
+    bool created = false;
+    rc = Create(dir.ino, name, kTypeFile, mode, uid, gid, std::string(),
+                (flags & O_EXCL) != 0, out, &created);
+  } else {
+    rc = Lookup(dir.ino, name, out);
+  }
+  if (rc != 0) return rc;
+  rc = Open(out->ino, flags);
+  Forget(out->ino, 1);  // the handle holds it now
+  return rc;
 }
 
 void Fs::Release(u64 ino) {

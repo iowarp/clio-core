@@ -54,7 +54,7 @@ and only size queries and tag opens complete in the client.</p>
 in granules carved from its own segment or, in
 <a href="#extent-mode">extent mode</a>, in granules leased from a node-local
 RAM bdev. The four-node coherence suite runs it this way, directly over the
-<a href="/modules/cache.html">cache module</a>. The
+<a href="/modules/replication.html">replication module</a>. The
 <a href="/design/chain.html">chain design page</a> covers how the layers
 stack.</p>
 
@@ -88,16 +88,17 @@ after every pool it names; the opt-in indexer, which names 568.0 as its
   half_life_ms: 10000
   max_sharer_entries: 65536
   nospace_wait_ms: 250
+  drop_wait_ms: 30000
 </pre>
 <p>A data-mode entry, from
 <code>context-transfer-engine/test/integration/shm_wtc_coherence/clio_config.yaml</code>
-(cache 568.0 over cache 563.0 over replication 561.0 over core 512.0):</p>
+(cache 568.0 over replication 561.0 over core 512.0):</p>
 <pre data-label="yaml">
 - mod_name: clio_cte_core_shm_cache_writethru
   pool_name: clio_cte_core_shm_cache_writethru
   pool_query: local
   pool_id: "568.0"
-  next_pool_id: "563.0"
+  next_pool_id: "561.0"
   capacity: "128M"
   log_depth: 16384
   max_blobs: 16384
@@ -427,6 +428,12 @@ remaining keys at their defaults without an error.</p>
   <dt><code>nospace_wait_ms</code></dt>
   <dd>Most a task-path put refused for room waits for earlier buffered
   ranges to flush before it writes around the cache. Default 250.</dd>
+  <dt><code>drop_wait_ms</code></dt>
+  <dd>Most a change waits for a node to confirm that it dropped its old
+  copies. After that the change fails ("Host is down"), and later changes to
+  what that node caches fail at once until it has confirmed. A node that most
+  nodes hold dead is not waited for. If a node stays half reachable, stop its
+  runtime: the others then go on. Default 30000.</dd>
   <dt><code>data_pool</code></dt>
   <dd>RAM bdev for extent mode, as <code>"major.minor"</code>. Unset: bytes
   live in the segment.</dd>

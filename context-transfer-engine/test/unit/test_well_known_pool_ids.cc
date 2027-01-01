@@ -41,14 +41,11 @@
  */
 
 #include <clio_cte/core/core_tasks.h>
-#ifdef CLIO_HAVE_FILESYSTEM
-#include <clio_cte/filesystem/filesystem_tasks.h>
+#ifdef CLIO_HAVE_HASH_FS
+#include <clio_cte/hash_fs/hash_fs_tasks.h>
 #endif
 #ifdef CLIO_HAVE_REPLICATION
 #include <clio_cte/replication/replication_tasks.h>
-#endif
-#ifdef CLIO_HAVE_CACHE
-#include <clio_cte/cache/cache_tasks.h>
 #endif
 #ifdef CLIO_HAVE_INDEXER
 #include <clio_cte/indexer/indexer_tasks.h>
@@ -69,9 +66,6 @@ constexpr clio::run::PoolId kWellKnownIds[] = {
     clio::cte::core::kCtePoolId,
 #ifdef CLIO_HAVE_REPLICATION
     clio::cte::replication::kReplicationPoolId,
-#endif
-#ifdef CLIO_HAVE_CACHE
-    clio::cte::cache::kCachePoolId,
 #endif
 #ifdef CLIO_HAVE_INDEXER
     clio::cte::indexer::kIndexerPoolId,

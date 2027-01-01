@@ -57,4 +57,18 @@ if(UNIX)
           ENVIRONMENT "SFS_TEST_SHM_CACHE=${shm};CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1")
     endforeach()
   endforeach()
+
+  # Who changed a file's data: the bookkeeping behind the page drops.
+  add_executable(test_change_log test_change_log.cc)
+  target_include_directories(test_change_log PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test)
+  target_link_libraries(test_change_log
+      clio_cte_single_fs_runtime
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT})
+  add_test(NAME cte_single_fs_change_log
+      COMMAND test_change_log
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  set_tests_properties(cte_single_fs_change_log PROPERTIES
+      TIMEOUT 60 LABELS "unit;cte;single_fs")
 endif()

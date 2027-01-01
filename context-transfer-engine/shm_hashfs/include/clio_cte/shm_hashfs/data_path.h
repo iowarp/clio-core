@@ -61,7 +61,9 @@
 #include <cstddef>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <clio_cte/hash_fs/hash_fs_client.h>
 
@@ -73,13 +75,21 @@ using clio::run::u64;
 /** File data I/O for a hash_fs volume through the shm write-through cache. */
 class DataPath {
  public:
+  DataPath() = default;
+  DataPath(const DataPath &) = delete;
+  DataPath &operator=(const DataPath &) = delete;
+  /** Stops the background retries (RetryLoop). */
+  ~DataPath();
+
   /**
    * Bind to a hash_fs client whose pools are bound (Client::BindPools).
    * @param cfs the client (outlives this object)
+   * @param self this node's container (Client::PoolShape)
+   * @param count containers in the pool (Client::PoolShape)
    * @return true when its data client reached the shm cache segment; false
    *         means every page op takes the task path (still correct)
    */
-  bool Bind(hash_fs::Client *cfs);
+  bool Bind(hash_fs::Client *cfs, u32 self, u32 count);
 
   /**
    * Write bytes of a file into the cache segment, page by page.
@@ -103,9 +113,27 @@ class DataPath {
   int Read(u64 id, u64 off, size_t size, char *dst);
 
   /**
+   * Write through the hash_fs task: the bytes are at the page owners, and the
+   * home knows the size, when it returns. For a file that several nodes write.
+   * Its ranks share pages, and the one that is ahead of the others shares with
+   * nobody: buffered, it runs away from them (3-7x) and fills the segment they
+   * all need.
+   * @param id file
+   * @param off file offset
+   * @param data source bytes
+   * @param size byte count
+   * @param n receives the bytes written
+   * @return 0 or an errno
+   */
+  int WriteDirect(u64 id, u64 off, const char *data, size_t size, u64 *n);
+
+  /**
    * Land the file's buffered pages at their owners, then raise its size and
    * mtime at its home to what this process wrote. No-op when nothing is
-   * unpublished. Returns only once every publish of the file that started
+   * unpublished. On failure the size stays unpublished: the next Publish
+   * sends it again, and so does a background thread until one succeeds (the
+   * caller may have been the file's last close).
+   * Returns only once every publish of the file that started
    * before this one finished sending has finished too, so a truncate after
    * it cannot be undone by one of them (#1658). Publishes started later are
    * not waited for: a thread publishing in a loop cannot starve it.
@@ -138,7 +166,33 @@ class DataPath {
     u64 end = 0;     ///< highest byte offset written + 1
     u64 mtime = 0;   ///< wall-clock ns of the last write
     u64 gen = 0;     ///< bumped per write (a publish erases only its own)
+    /** The file's shrink generation as this process knew it at the first
+     *  of these writes (the truncate fence of their publish; #1662). */
+    u64 fence = 0;
   };
+
+  /** known_gen_ is cleared past this many files (it only saves probes). */
+  static constexpr size_t kMaxKnownGens = 1 << 16;
+
+  /** Pause between background retries of failed publishes (ms). */
+  static constexpr int kRetryPeriodMs = 1000;
+
+  /**
+   * One attempt of Publish.
+   * @param id the file's packed id
+   * @return 0 or an errno
+   */
+  int PublishOnce(u64 id);
+
+  /**
+   * Have the background thread publish a file until it succeeds; starts the
+   * thread on first use.
+   * @param id the file's packed id
+   */
+  void RetryLater(u64 id);
+
+  /** Background thread: publish the files of retry_ every kRetryPeriodMs. */
+  void RetryLoop();
 
   /**
    * Read through the hash_fs Read task (which routes to a dead owner's
@@ -176,7 +230,28 @@ class DataPath {
    */
   bool HasPending(u64 id);
 
+  /**
+   * Where a page's put or get goes when the segment can't take it: this node's
+   * cache container. While this node is cut off from most others, a page it
+   * owns names it by its id instead of Local(): that marks the request as sent
+   * to the owner, which refuses it then.
+   * @param tag the file's tag
+   * @param page the page's blob name
+   */
+  clio::run::PoolQuery CacheQuery(const clio::cte::core::TagId &tag,
+                                  const std::string &page);
+  /**
+   * Where to read a page this process has no unlanded bytes of: its home's
+   * cache container, which sees every write acknowledged there.
+   * @param tag the file's tag
+   * @param page the page's blob name
+   */
+  clio::run::PoolQuery ReadQuery(const clio::cte::core::TagId &tag,
+                                 const std::string &page);
+
   hash_fs::Client *cfs_ = nullptr;
+  u32 me_ = 0;      ///< this node
+  u32 nodes_ = 1;   ///< how many there are
   bool fill_reads_ = false;  ///< segment misses fill whole pages here
   std::mutex mu_;
   std::unordered_map<u64, Pending> pending_;
@@ -185,6 +260,12 @@ class DataPath {
   /** Per file, tickets of publishes whose size advance is on its way. */
   std::unordered_map<u64, std::set<u64>> publishing_;
   std::condition_variable published_cv_;  ///< a publish finished (mu_)
+  /** Nonzero shrink generations the files' homes last reported (mu_). */
+  std::unordered_map<u64, u64> known_gen_;
+  std::unordered_set<u64> retry_;    ///< files whose publish failed (mu_)
+  std::condition_variable retry_cv_;  ///< wakes RetryLoop (mu_)
+  bool stop_ = false;                 ///< RetryLoop must end (mu_)
+  std::thread retry_thread_;          ///< runs RetryLoop once needed (mu_)
 };
 
 }  // namespace clio::cte::shm_hashfs

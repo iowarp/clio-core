@@ -1,8 +1,8 @@
 # Compose for the MPI-IO adapter tests. Like ../cfs_adapter_config.yaml, but
 # the core's only device is a FILE bdev: "a failed write is reported at sync"
 # caps the process's file size so the storage write fails with EFBIG, which
-# only a file-backed tier can do. clio-fs creates no pools and assumes no pool
-# ids: the interceptor finds the filesystem pool by name (clio_cte_filesystem).
+# only a file-backed tier can do. The adapter uses GenericFs's default pool,
+# clio_cte_hash_fs.
 compose:
   - mod_name: clio_cte_core
     pool_name: cte_mpiio_test
@@ -18,8 +18,8 @@ compose:
     dpe:
       dpe_type: "max_bw"
 
-  - mod_name: clio_cte_filesystem
-    pool_name: clio_cte_filesystem
+  - mod_name: clio_cte_hash_fs
+    pool_name: clio_cte_hash_fs
     pool_query: local
-    pool_id: 560.0
+    pool_id: 580.0
     next_pool_id: 512.0

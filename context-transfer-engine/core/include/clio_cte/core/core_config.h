@@ -62,6 +62,11 @@ struct PerformanceConfig {
                                     // always cleared on a volatile core)
   clio::run::u64
       transaction_log_capacity_bytes_;  // Total WAL capacity (default 32MB)
+  /** WAL shard files of each kind (blob, tag); 0: one per worker. Every
+   *  commit round flushes the drive once per shard with new records, so
+   *  fewer shards make fsync cheaper; more keep workers from sharing a
+   *  shard's lock. A store that already has more keeps them. */
+  clio::run::u32 metadata_log_shards_;
   /** fsync(2) through clio-fs: false ("durable", the default) returns only
    *  once the devices holding the file's bytes are synced, with the metadata
    *  WAL that locates them (the write-back cache flushes dirty volatile
@@ -86,6 +91,7 @@ struct PerformanceConfig {
         flush_metadata_period_ms_(5000),
         metadata_log_path_(""),
         transaction_log_capacity_bytes_(32ULL * 1024ULL * 1024ULL),
+        metadata_log_shards_(0),
         fsync_deferred_(false),
         held_free_limit_bytes_(1ULL << 30) {}
 };

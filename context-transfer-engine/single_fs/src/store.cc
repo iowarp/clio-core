@@ -174,12 +174,22 @@ bool Store::CheckRoom(u64 written) {
   f.Wait();
   if (f->GetReturnCode() == 0 && f->remaining_capacity_ >= kRoom) {
     const u64 grant = f->remaining_capacity_ / 2;
+    granted_.store(grant, std::memory_order_relaxed);
     admit_low_.store(written + grant / 2, std::memory_order_relaxed);
     low_told_.store(false, std::memory_order_relaxed);
     admit_limit_.store(written + grant, std::memory_order_relaxed);
     full_.store(false, std::memory_order_relaxed);
   }
   return !Full();
+}
+
+bool Store::Roomy() const {
+  /** Test hook, CLIO_TEST_ROOMY_BYTES: small test stores count as roomy. */
+  static const u64 least = [] {
+    const std::string e = ctp::SystemInfo::Getenv("CLIO_TEST_ROOMY_BYTES");
+    return e.empty() ? u64{1} << 30 : std::strtoull(e.c_str(), nullptr, 10);
+  }();
+  return !Full() && granted_.load(std::memory_order_relaxed) >= least;
 }
 
 u64 Store::Generation() {
@@ -192,10 +202,17 @@ bool Store::RuntimeAlive() {
   return ctp::SystemInfo::IsProcessAlive(ipc->GetRuntimePid());
 }
 
-int Store::SyncTag(const core::TagId &tag) {
-  auto f = core_.AsyncSyncTag(tag, PoolQuery::Local());
+int Store::SyncTag(const core::TagId &tag, u32 flags) {
+  const u64 handed = handed_.load();
+  auto f = core_.AsyncSyncTag(tag, PoolQuery::Local(), -1, nullptr, flags);
   f.Wait();
-  return CoreErrno(f->GetReturnCode());
+  const int rc = CoreErrno(f->GetReturnCode());
+  if (rc == 0 && (flags & core::kSyncHandOver) == 0) {
+    u64 cur = flushed_.load();
+    while (cur < handed && !flushed_.compare_exchange_weak(cur, handed)) {
+    }
+  }
+  return rc;
 }
 
 int Store::ReadInode(u64 ino, InodeRec *in, u32 *slot) {
@@ -255,7 +272,12 @@ void Store::DeleteItems(u64 ino, const std::vector<u64> &dir_blocks) {
   (void)DeleteKeys(&keys);  // an absent slot is fine
 }
 
-int Store::SyncMeta() { return SyncTag(meta_); }
+int Store::SyncMeta(bool flush) {
+  if (flush) return SyncTag(meta_);
+  const int rc = SyncTag(meta_, core::kSyncHandOver);
+  if (rc == 0) handed_.fetch_add(1);
+  return rc;
+}
 
 int Store::SnapshotCore() {
   auto f = core_.AsyncFlushMetadata(PoolQuery::Local(), 0);
@@ -331,7 +353,9 @@ int Store::SyncIsDeferred(u32 *deferred) {
   return CoreErrno(f->GetReturnCode());
 }
 
-int Store::SyncJournal() { return SyncTag(journal_); }
+int Store::SyncJournal(bool flush) {
+  return SyncTag(journal_, flush ? 0 : core::kSyncHandOver);
+}
 
 int Store::ReadSupers(std::vector<Super> *out, BadSupers *bad) {
   out->clear();
@@ -432,6 +456,17 @@ int Store::GetPage(u64 ino, u64 page, u64 off, u64 n, char *dst) {
   if (grc == 0) return 0;
   if (grc != 1) return EIO;
   return GetPageClipped(name, off, n, dst);
+}
+
+void Store::PrefetchPage(u64 ino, u64 page) {
+  static char scratch[64];  // the hint's one byte: nobody reads it
+  auto *ipc = CLIO_CPU_IPC;
+  auto t = ipc->NewTask<core::GetBlobTask>(
+      clio::run::CreateTaskId(), core_.pool_id_, PoolQuery::Local(), data_,
+      PageName(ino, page).c_str(), 0, 1, core::kCtePrefetchHint,
+      ctp::ipc::ShmPtr<>::FromRaw(scratch), core::Context());
+  t.get()->task_flags_.SetBits(TASK_FIRE_AND_FORGET);
+  ipc->Send(t);
 }
 
 int Store::GetPageClipped(const std::string &name, u64 off, u64 n,

@@ -15,6 +15,7 @@ add_clio_module_runtime(
     src/fs_inode_table.cc
     src/fs_block_persist.cc
     src/fs_home_cache.cc
+    src/fs_purge.cc
     src/fs_lease.cc
     src/fs_sys_records.cc
     src/fs_volume.cc
@@ -26,6 +27,8 @@ add_clio_module_client(
   SOURCES
     src/hash_fs_client.cc
     src/fs_lease_holder.cc
+    src/fs_stat_cache.cc
+    src/fs_write_buffer.cc
 )
 
 # The filesystem chimod is an interface over the CTE core — link its client
@@ -52,3 +55,9 @@ if(TARGET clio_cte_hash_fs_client)
   target_compile_definitions(clio_cte_hash_fs_client PRIVATE
     CLIO_CTE_HFS_BUILDING_DLL=1)
 endif()
+
+# GenericFs (#1509): the client implements clio::cte::fs::Filesystem, so its
+# vtable lives in the client library -- and the runtime, which holds a
+# Client bound to its own pool, links the client for it.
+target_link_libraries(clio_cte_hash_fs_client PUBLIC clio_cte_generic_fs)
+target_link_libraries(clio_cte_hash_fs_runtime PUBLIC clio_cte_hash_fs_client)

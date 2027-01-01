@@ -69,6 +69,8 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "simple_test.h"
@@ -89,6 +91,8 @@ using namespace std::chrono_literals;
 // Include the allocator WAL directly for the compaction test (drives the log
 // without a runtime).
 #include <clio_runtime/bdev/bdev_alloc_log.h>
+
+#include <clio_ctp/io/io_error.h>
 
 // Include admin client for pool management
 #include "clio_ctp/serialize/msgpack_wrapper.h"
@@ -518,6 +522,52 @@ TEST_CASE("bdev_lazy_file_growth", "[bdev][file][growth]") {
   }
 }
 
+/** Every growth pauses the writes to the file, so one that keeps growing must
+ *  take ever larger steps, and still back every block it hands out. */
+TEST_CASE("bdev_file_growth_steps", "[bdev][file][growth]") {
+  BdevChimodFixture fixture;
+  if (fixture.getNumContainers() != 1) return;  // stats the file locally
+  auto file_size_of = [](const std::string &path) -> clio::run::i64 {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return -1;
+    return static_cast<clio::run::i64>(st.st_size);
+  };
+  REQUIRE(g_initialized);
+  constexpr clio::run::u64 kUnit = 1024 * 1024;
+  constexpr int kUnits = 64;
+  clio::run::PoolId custom_pool_id(157, 0);
+  clio::run::bdev::Client client(custom_pool_id);
+  auto create_task = client.AsyncCreate(
+      clio::run::PoolQuery::Dynamic(), fixture.getTestFile(), custom_pool_id,
+      clio::run::bdev::BdevType::kFile, 2 * kUnits * kUnit, 32, 4096,
+      /*perf_metrics=*/nullptr, /*alloc_log_path=*/"", kUnit);
+  create_task.Wait();
+  REQUIRE(create_task->GetReturnCode() == 0);
+  client.pool_id_ = create_task->new_pool_id_;
+  auto pool_query = clio::run::PoolQuery::DirectHash(0);
+  clio::run::u64 used = 0;
+  clio::run::i64 last = file_size_of(fixture.getTestFile());
+  int steps = 0;
+  for (int i = 0; i < kUnits; ++i) {
+    auto alloc = client.AsyncAllocateBlocks(pool_query, kUnit);
+    alloc.Wait();
+    REQUIRE(alloc->return_code_ == 0);
+    for (const auto &b : alloc->blocks_) {
+      used = std::max<clio::run::u64>(used, b.offset_ + b.size_);
+    }
+    const clio::run::i64 size = file_size_of(fixture.getTestFile());
+    REQUIRE(size >= static_cast<clio::run::i64>(used));  // always backed
+    REQUIRE(size <= static_cast<clio::run::i64>(used + 16 * kUnit));
+    REQUIRE(size % static_cast<clio::run::i64>(kUnit) == 0);
+    if (size != last) ++steps;
+    last = size;
+    // The free space of the disk is sampled in the background.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  INFO("growth steps: " << steps);
+  REQUIRE(steps < kUnits / 2);
+}
+
 /**
  * The backing file is deleted while the device is in use (#1210). The bdev
  * reopens it by path to sync and to grow; with O_CREAT those reopens made a
@@ -887,6 +937,79 @@ TEST_CASE("bdev_unaligned_alloc_free_accounting", "[bdev][allocate][align]") {
     // capacity. Hence exact equality rather than a one-sided bound.
     REQUIRE(remaining_after == remaining_before);
   }
+}
+
+/**
+ * A request the kernel answers with a passing error (EAGAIN) is submitted
+ * again: the write lands and the read gives its bytes. An error that doesn't
+ * go away is still reported, as a passing one (#1783).
+ */
+TEST_CASE("bdev_passing_errors_are_retried", "[bdev][io][1783]") {
+  BdevChimodFixture fixture;
+  if (fixture.getNumContainers() != 1) {
+    HLOG(kInfo, "bdev_passing_errors_are_retried: skipping "
+                "(num_containers != 1)");
+    return;
+  }
+  REQUIRE(g_initialized);
+  clio::run::PoolId pool_id(144, 0);
+  clio::run::bdev::Client client(pool_id);
+  REQUIRE(fixture.createTestFile(kDefaultFileSize));
+  REQUIRE(BdevChimodFixture::CreateBdevAsync(
+      client, clio::run::PoolQuery::Dynamic(), fixture.getTestFile(), pool_id,
+      clio::run::bdev::BdevType::kFile));
+  const auto q = clio::run::PoolQuery::DirectHash(0);
+  auto alloc = client.AsyncAllocateBlocks(q, k64KB);
+  alloc.Wait();
+  REQUIRE(alloc->return_code_ == 0);
+  REQUIRE(alloc->blocks_.size() == 1);
+  const clio::run::bdev::Block block = alloc->blocks_[0];
+  auto buf = CLIO_IPC->AllocateBuffer(k64KB);
+  REQUIRE_FALSE(buf.IsNull());
+  const std::string marker = fixture.getTestFile() + ".again";
+  // The first `n` submissions of each request get EAGAIN from now on.
+  auto fail_first = [&](size_t n) {
+    std::filesystem::remove(marker);
+    if (n > 0) std::ofstream(marker) << std::string(n, 'x');
+    std::this_thread::sleep_for(300ms);  // the device looks every 100 ms
+  };
+  auto write = [&](int byte) {
+    memset(buf.ptr_, byte, k64KB);
+    auto t = client.AsyncWrite(q, WrapBlock(block),
+                               buf.shm_.template Cast<void>(), k64KB);
+    t.Wait();
+    return std::make_pair(t->GetReturnCode(), t->io_error_);
+  };
+  // The return code, the error category and how many bytes are `byte`.
+  auto read = [&](int byte) {
+    memset(buf.ptr_, 0, k64KB);
+    auto t = client.AsyncRead(q, WrapBlock(block),
+                              buf.shm_.template Cast<void>(), k64KB);
+    t.Wait();
+    const auto good = std::count(buf.ptr_, buf.ptr_ + k64KB,
+                                 static_cast<char>(byte));
+    return std::make_tuple(t->GetReturnCode(), t->io_error_,
+                           static_cast<clio::run::u64>(good));
+  };
+  constexpr auto kPassing =
+      static_cast<clio::run::u32>(ctp::IoError::kTransient);
+
+  fail_first(3);
+  REQUIRE(write(0x5A).first == 0);
+  REQUIRE(read(0x5A) == std::make_tuple(0u, 0u, k64KB));
+
+  fail_first(5000);  // more than it tries
+  const auto w = write(0x5B);
+  REQUIRE(w.first != 0);
+  REQUIRE(w.second == kPassing);
+  const auto r = read(0x5B);
+  REQUIRE(std::get<0>(r) != 0);
+  REQUIRE(std::get<1>(r) == kPassing);
+
+  fail_first(0);
+  REQUIRE(write(0x5C).first == 0);
+  REQUIRE(read(0x5C) == std::make_tuple(0u, 0u, k64KB));
+  CLIO_IPC->FreeBuffer(buf);
 }
 
 TEST_CASE("bdev_write_read_basic", "[bdev][io][basic]") {

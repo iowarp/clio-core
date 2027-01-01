@@ -15,8 +15,7 @@ target_include_directories(clio_cte_vfd_unit_tests SYSTEM PUBLIC
 
 target_link_libraries(clio_cte_vfd_unit_tests
     clio_vfd         # the driver under test
-    clio_cte_filesystem_client  # descriptor layer + chimod client
-    clio_cte_filesystem_client
+    clio_cte_generic_fs  # GenericFs (#1509)
     clio_cte_core_client
     ctp::cxx
     ctp::interceptor
@@ -25,7 +24,7 @@ target_link_libraries(clio_cte_vfd_unit_tests
 
 add_dependencies(clio_cte_vfd_unit_tests
     clio_cte_core_runtime
-    clio_cte_filesystem_runtime
+    clio_cte_hash_fs_runtime
     clio_bdev_runtime
     clio_admin_runtime)
 
@@ -41,8 +40,7 @@ target_include_directories(clio_cte_vfd_no_runtime_tests SYSTEM PUBLIC
 
 target_link_libraries(clio_cte_vfd_no_runtime_tests
     clio_vfd
-    clio_cte_filesystem_client  # descriptor layer + chimod client
-    clio_cte_filesystem_client
+    clio_cte_generic_fs  # GenericFs (#1509)
     clio_cte_core_client
     ctp::cxx
     ctp::interceptor

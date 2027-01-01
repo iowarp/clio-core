@@ -35,8 +35,10 @@
 #define CLIO_RUNTIME_RUNTIME_PID_RECORD_H_
 
 /**
- * The runtime's pid record: a one-line file in the per-user memfd dir naming
- * the process that owns a given runtime port.
+ * The runtime's pid record: a file in the per-user memfd dir whose first line
+ * names the process that owns a given runtime port. The second line is its
+ * protocol number (see protocol.h), which a client checks before it touches
+ * the runtime's shared memory.
  *
  * Only Linux backs shared-memory segments with /proc/<pid>/fd symlinks, which
  * is how `clio_run stop`/`status` normally learn the local runtime's pid.
@@ -62,6 +64,7 @@
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_ctp/util/config_parse.h"
 #include "clio_ctp/util/msan.h"
+#include "clio_runtime/protocol.h"
 #include "clio_runtime/types.h"
 
 namespace clio::run {
@@ -113,8 +116,26 @@ inline int ReadRuntimePidRecord(u32 port) {
 }
 
 /**
- * Record a pid as the owner of this runtime port. Written as a single line
- * so a concurrent reader either sees the whole pid or rejects the record.
+ * Read the protocol number recorded for this port.
+ * @param port the runtime port the record is keyed on
+ * @return the number; 0 if there is none: the runtime's build is older than
+ *         that, it is just writing the record, or there is no record
+ */
+inline u32 ReadRuntimeProtocol(u32 port) {
+  std::ifstream in(RuntimePidRecordPath(port));
+  CTP_MSAN_UNPOISON_OBJ(in);  // see ReadRuntimePidRecord
+  std::string pid, line;
+  if (!in.is_open() || !std::getline(in, pid) || !std::getline(in, line)) {
+    return 0;
+  }
+  CTP_MSAN_UNPOISON_OBJ(in);
+  CTP_MSAN_UNPOISON_STRING(line);
+  return in.eof() ? 0 : static_cast<u32>(std::atoi(line.c_str()));
+}
+
+/**
+ * Record a pid as the owner of this runtime port, and this build's protocol
+ * number. A concurrent reader either sees a whole line or rejects it.
  * @param port the runtime port to key the record on
  * @param pid the owning runtime's pid
  */
@@ -122,7 +143,7 @@ inline void WriteRuntimePidRecord(u32 port, int pid) {
   ctp::SystemInfo::EnsureMemfdDir();
   std::ofstream out(RuntimePidRecordPath(port), std::ios::trunc);
   if (out.is_open()) {
-    out << pid << "\n";
+    out << pid << "\n" << OwnProtocol() << "\n";
   }
 }
 

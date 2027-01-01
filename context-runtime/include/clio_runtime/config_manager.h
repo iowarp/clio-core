@@ -379,6 +379,15 @@ class ConfigManager : public ctp::BaseConfig {
   u32 GetMissingPoolWaitMs() const { return missing_pool_wait_ms_; }
 
   /**
+   * How long a request from another node or a client is held for a pool that
+   * is not (fully) created here, before it is answered with kUnknownPoolRc
+   * (a client) or kPeerLacksPoolRc (another node)
+   * (runtime.held_request_wait_ms, #1760).
+   * @return the wait in milliseconds
+   */
+  u32 GetHeldRequestWaitMs() const { return held_request_wait_ms_; }
+
+  /**
    * Get SGD learning rate for task load prediction model
    * @return Learning rate (default: 0.2)
    */
@@ -616,6 +625,7 @@ class ConfigManager : public ctp::BaseConfig {
   IdleSpinMode idle_spin_ = IdleSpinMode::kAuto;
   u32 usable_cpus_ = 1;                      // CPUs this process may use
   u32 missing_pool_wait_ms_ = 30000;         // #1758: wait for a missing pool
+  u32 held_request_wait_ms_ = 120000;        // #1760: hold a request that long
   u32 client_reap_grace_s_ = 30;             // #1192: dead-client reap grace
   // #628 task-progress probe (0 = disabled). ON by default (issue #774): this
   // probe is the ONLY recovery for a cross-node task whose response was lost

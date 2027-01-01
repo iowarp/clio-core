@@ -52,8 +52,7 @@ add_library(clio_cte_mpiio SHARED
         ${CMAKE_CURRENT_SOURCE_DIR}/mpiio_api.cc)
 target_link_libraries(clio_cte_mpiio
         MPI::MPI_CXX
-        clio_cte_filesystem_client  # descriptor layer + chimod client
-        clio_cte_core_client
+        clio_cte_generic_fs  # GenericFs (#1509): no filesystem module linked
         ctp::cxx
         ctp::interceptor
         dl)

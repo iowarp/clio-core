@@ -129,6 +129,16 @@ int Fs::TakeLostLocked(InodeEnt *e, u64 *seen) {
   return EIO;
 }
 
+int Fs::TakeErrorLocked(InodeEnt *e, int rc, u64 *seen) {
+  if (e == nullptr) return rc;
+  if (e->data_err != 0) {
+    rc = e->data_err;
+    e->data_err = 0;
+  }
+  // Taken last, so that another error does not use it up.
+  return rc != 0 ? rc : TakeLostLocked(e, seen);
+}
+
 u64 Fs::SampleLost(u64 ino) {
   std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
@@ -236,7 +246,7 @@ int Fs::ReserveHeld(u64 ino, u64 end, u64 *old_size, bool *reserved) {
   r.ino = ino;
   r.attr.size = end;
   r.attr.mtime = r.attr.ctime = NowNs();
-  rc = LogApplyLocked(&r);
+  rc = LogApplyLocked(&r, /*growth=*/true);
   if (rc == 0) *reserved = true;
   return rc;
 }
@@ -322,9 +332,13 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     const u64 page = cur / kPageSize;
     const bool is_new = std::binary_search(fresh.begin(), fresh.end(), page);
     const u32 flags = is_new ? clio::cte::core::kCtePutNewBlob : 0u;
-    if (!have_lock) {
-      rc = AdmitData(NewSpace(page, po + len, old_size, is_new));
-      if (rc != 0) break;
+    const u64 space =
+        have_lock ? 0 : NewSpace(page, po + len, old_size, is_new);
+    data_putting_.fetch_add(space);  // before it is admitted: see CountRoom
+    rc = AdmitData(space);
+    if (rc != 0) {
+      data_putting_.fetch_sub(space);
+      break;
     }
     rc = store_.PutPage(ino, page, po, len, buf + done, flags);
     if (rc == ENOSPC && !have_lock) {
@@ -333,6 +347,7 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
         rc = store_.PutPage(ino, page, po, len, buf + done, flags);
       }
     }
+    data_putting_.fetch_sub(space);
     if (rc == 0) done += len;
   }
   // Before LowerHeld: an appender holding the size lock may be waiting.
@@ -352,8 +367,8 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   InodeEnt *e = InodeLocked(ino, &lrc);
   if (e != nullptr && done < n && rc != 0 && e->data_err == 0) {
     // With the kernel's writeback cache this write was acknowledged to the
-    // program long ago: keep the failure for every later fsync and close,
-    // not only the fsync whose writeback hit it (#1447).
+    // program long ago: keep the failure until an fsync or close reports it
+    // (#1447) -- once, as Linux reports a writeback error.
     e->data_err = rc;
   }
   if (e != nullptr && done > 0) {
@@ -383,9 +398,6 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   return static_cast<std::int64_t>(done);
 }
 
-/** A file's put pages stop being tracked past this many (64 GiB). */
-constexpr size_t kMaxTrackedPages = 1u << 16;
-
 void Fs::ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
                          size_t n, std::vector<u64> *fresh) {
   const u64 first = off / kPageSize;
@@ -397,18 +409,8 @@ void Fs::ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
     return false;
   };
   fresh_cv_.wait(*g, [&] { return !busy(); });
-  if (ino < fresh_floor_ || untracked_pages_.count(ino) != 0) return;
-  std::unordered_set<u64> &pages = put_pages_[ino];
-  for (u64 p = first; p <= last; ++p) {
-    if (pages.insert(p).second) {
-      fresh->push_back(p);
-      fresh_inflight_.insert({ino, p});
-    }
-  }
-  if (pages.size() > kMaxTrackedPages) {
-    untracked_pages_.insert(ino);  // the claims above stay valid
-    put_pages_.erase(ino);
-  }
+  written_.Mark(ino, off, n, next_ino_, fresh);
+  for (const u64 p : *fresh) fresh_inflight_.insert({ino, p});
 }
 
 void Fs::ReleaseFreshPages(u64 ino, std::vector<u64> *fresh) {
@@ -438,7 +440,12 @@ std::int64_t Fs::Append(u64 ino, const char *buf, size_t n) {
   }
   // Before the size lock, which making room must not wait under. Another
   // append may move the end meanwhile; what is needed stays about the same.
-  rc = AdmitData(DeviceBytes(size + n) - DeviceBytes(size));
+  const u64 space = DeviceBytes(size + n) - DeviceBytes(size);
+  data_putting_.fetch_add(space);
+  // Taken off again on every way out, after the puts.
+  const std::unique_ptr<std::atomic<u64>, std::function<void(std::atomic<u64> *)>>
+      putting(&data_putting_, [space](std::atomic<u64> *p) { *p -= space; });
+  rc = AdmitData(space);
   if (rc != 0) return -rc;
   std::lock_guard<std::mutex> sl(*size_mu);  // appends on this file serialize
   {
@@ -504,12 +511,12 @@ int Fs::TruncateFile(u64 ino, u64 size) {
     hw = e->rec.hw == kHwUnknown ? kHwUnknown : std::max(e->rec.hw, cur);
   }
   {
-    std::lock_guard<std::mutex> dg(dmu_);
-    rc = durable_seq_.load() >= seq ? 0 : FlushJournal();
+    std::lock_guard<std::mutex> jg(jmu_);
+    rc = flushed_seq_.load() >= seq ? 0 : FlushJournal(true);
     if (rc != 0) {
       // Not stored, and nothing is cut yet: the file stays as it was. The
       // truncate's record is back in the journal's buffer. The undo joins it
-      // before dmu_ lets anyone commit, so the next chunk holds both.
+      // before jmu_ lets anyone commit, so the next chunk holds both.
       std::lock_guard<NsMutex> g(mu_);
       (void)LogApplyLocked(&undo);
       return rc;
@@ -536,8 +543,19 @@ int Fs::TruncateFile(u64 ino, u64 size) {
   return rc;
 }
 
+void Fs::ReadAhead(u64 ino, u64 off, size_t want, u64 size) {
+  if (opt_.read_ahead_pages == 0) return;
+  u64 from = 0;
+  const u64 n =
+      read_runs_.Take(ino, want, off / kPageSize, (size - 1) / kPageSize,
+                      opt_.read_ahead_pages, &from);
+  for (u64 p = from; p < from + n; ++p) store_.PrefetchPage(ino, p);
+}
+
 std::int64_t Fs::Read(u64 ino, u64 off, size_t n, char *buf) {
+  size_t want = 0;
   u64 size = 0;
+  bool unwritten = false;
   {
     std::lock_guard<NsMutex> g(mu_);
     int rc = 0;
@@ -545,9 +563,19 @@ std::int64_t Fs::Read(u64 ino, u64 off, size_t n, char *buf) {
     if (e == nullptr) return -rc;
     if (e->rec.attr.type != kTypeFile) return -EISDIR;
     size = e->rec.attr.size;
+    if (off >= size || n == 0) return 0;
+    want = static_cast<size_t>(std::min<u64>(n, size - off));
+    unwritten = mount_lock_.Held() && written_.Unwritten(ino, off, want);
   }
-  if (off >= size || n == 0) return 0;
-  const size_t want = static_cast<size_t>(std::min<u64>(n, size - off));
+  if (unwritten) {
+    // A hole. The kernel's writeback cache reads the page around every
+    // partial write inside the size, one at a time under the inode lock; in
+    // a file written out of order those are nearly all holes.
+    std::fill(buf, buf + want, '\0');
+    unwritten_reads_.fetch_add(1, std::memory_order_relaxed);
+    return static_cast<std::int64_t>(want);
+  }
+  ReadAhead(ino, off, want, size);
   size_t done = 0;
   while (done < want) {
     const u64 cur = off + done;
@@ -577,12 +605,7 @@ int Fs::Fsync(u64 ino, u64 *seen) {
     int rc = SyncAllData(data_seq, false);  // the pages put so far
     std::lock_guard<NsMutex> g(mu_);
     int lrc = 0;
-    InodeEnt *e = InodeLocked(ino, &lrc);
-    // A failed flush of this file's acknowledged writes, kept since: every
-    // later fsync and close reports it (#1447).
-    if (e != nullptr && e->data_err != 0) rc = e->data_err;
-    // Taken last, so that another error does not use it up.
-    if (rc == 0 && e != nullptr) rc = TakeLostLocked(e, seen);
+    rc = TakeErrorLocked(InodeLocked(ino, &lrc), rc, seen);
     if (rc != 0) return rc;
   }
   return WaitDurable(seq);  // every record that changed the inode
@@ -615,7 +638,7 @@ int Fs::Flush(u64 ino, u64 *seen) {
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
-  return e->data_err != 0 ? e->data_err : TakeLostLocked(e, seen);
+  return TakeErrorLocked(e, 0, seen);
 }
 
 }  // namespace clio::cte::single_fs

@@ -29,7 +29,8 @@ namespace clio::cte::shm_wtc {
   X(kFlushLog, FlushLogTask, FlushLog)                                     \
   X(kInvalidate, InvalidateTask, Invalidate)                               \
   X(kHomeFlush, HomeFlushTask, HomeFlush)                                  \
-  X(kTagAttrs, clio::cte::core::GetTagSizeTask, TagAttrs)
+  X(kTagAttrs, clio::cte::core::GetTagSizeTask, TagAttrs)                  \
+  X(kWatchPeers, WatchPeersTask, WatchPeers)
 
 void Runtime::Init(const clio::run::PoolId &pool_id, const std::string &pool_name,
                    clio::run::u32 container_id) {

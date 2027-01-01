@@ -40,6 +40,7 @@
 #ifndef CLIO_CTE_CORE_BLOB_PLACEMENT_H_
 #define CLIO_CTE_CORE_BLOB_PLACEMENT_H_
 
+#include <atomic>
 #include <functional>
 #include <string>
 
@@ -140,6 +141,32 @@ inline bool InMinority(clio::run::PoolId pool_id) {
   }
   return alive * 2 < n;
 }
+
+/**
+ * InMinority, remembered: asked on every page access. It costs two loads until
+ * the state of a node changes.
+ */
+class MinorityFlag {
+ public:
+  /**
+   * @param pool_id the pool (always the same one)
+   * @return InMinority(pool_id)
+   */
+  bool Get(clio::run::PoolId pool_id) {
+    auto *ipc = CLIO_IPC;
+    // Read before the states: a change meanwhile makes the next call look.
+    const clio::run::u64 version = ipc->NodeStatesVersion();
+    const clio::run::u64 known = known_.load(std::memory_order_acquire);
+    if (known >> 1 == version) return (known & 1) != 0;
+    if (PoolContainers(pool_id) == 0) return false;  // not known yet
+    const bool is = InMinority(pool_id);
+    known_.store(version << 1 | (is ? 1 : 0), std::memory_order_release);
+    return is;
+  }
+
+ private:
+  std::atomic<clio::run::u64> known_{~0ull};  ///< version * 2 + the answer
+};
 
 /**
  * The container serving the owner's blobs now: the owner while its node is

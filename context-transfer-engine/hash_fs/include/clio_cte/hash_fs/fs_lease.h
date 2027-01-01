@@ -82,6 +82,10 @@ enum LeaseKind : clio::run::u32 {
    *  change to that name revokes it, so a daemon caching some names of a
    *  shared directory is not asked to ack every create there. */
   kLeaseName = 3,
+  /** The pages of an open file (ids_: inode ids). Unlike the others it
+   *  outlives a revoke, and only a change to the file's data by another
+   *  client revokes it (DataMark). */
+  kLeasePages = 4,
 };
 
 /** What a LeaseTask does. */
@@ -95,11 +99,18 @@ enum LeaseOp : clio::run::u32 {
 enum RevokeKind : clio::run::u32 {
   kRevokeAttr = 1,   ///< id_'s attributes (and listing); its lease is gone
   kRevokeEntry = 2,  ///< the name name_ in directory id_; the lease stays
-  kRevokeAll = 3,    ///< everything this daemon caches; every lease is gone
+  /** Everything this daemon caches; every lease is gone. With kRevokePages as
+   *  the id, also the pages of files that are open. */
+  kRevokeAll = 3,
   /** Every name in directory id_ and its attributes; both leases are gone
    *  (this node's copy of it was dropped, or the directory was removed). */
   kRevokeDir = 4,
+  /** Another client changed the data of file id_: drop its cached pages. The
+   *  lease stays. */
+  kRevokePagesOf = 5,
 };
+/** LeaseRevoke::id_ of a kRevokeAll that also drops all file pages. */
+constexpr clio::run::u64 kRevokePages = 1;
 
 /** Longest lease a daemon is granted (the hash_fs cache lease). */
 constexpr clio::run::u32 kMaxDaemonLeaseMs = 10000;
@@ -142,6 +153,8 @@ struct LeaseGrants {
   clio::run::u32 dir_has_xattr_ = 1;
   /** Whether the named inode has xattrs (valid when attr_ms_ != 0). */
   clio::run::u32 file_has_xattr_ = 1;
+  /** Inode number of the file whose name the change removed (0: none). */
+  clio::run::u64 old_ino_ = 0;
 };
 
 /**
@@ -168,6 +181,7 @@ inline std::string EncodeLeaseGrants(const LeaseGrants &g) {
   e.U32(g.dir_nlink_);
   e.U32(g.dir_has_xattr_);
   e.U32(g.file_has_xattr_);
+  e.U64(g.old_ino_);
   return out;
 }
 
@@ -187,7 +201,7 @@ inline bool DecodeLeaseGrants(const std::string &s, LeaseGrants *g) {
          d.U64(&g->dir_mtime_) && d.U64(&g->dir_ctime_) &&
          d.U32(&g->dir_uid_) && d.U32(&g->dir_gid_) && d.U32(&g->dir_mode_) &&
          d.U32(&g->dir_nlink_) && d.U32(&g->dir_has_xattr_) &&
-         d.U32(&g->file_has_xattr_);
+         d.U32(&g->file_has_xattr_) && d.U64(&g->old_ino_);
 }
 
 /**

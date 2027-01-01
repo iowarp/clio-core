@@ -10,7 +10,7 @@ Design: `$HOME/coroutines.md`.
 ## Run it
 
 ```bash
-./context-runtime/coroc/build.sh                      # build the transpiler (needs an LLVM with dev files)
+./context-runtime/coroc/scripts/build.sh                      # build the transpiler (needs an LLVM with dev files)
 ./context-runtime/test/co/run_coroc.sh      # transpile + differential test + SYCL + AOT
 ```
 

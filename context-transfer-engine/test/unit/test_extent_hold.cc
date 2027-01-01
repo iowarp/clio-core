@@ -1783,13 +1783,15 @@ int RunShardCount(const std::vector<const char *> &hooks) {
   INFO("blob shards past 0 holding records: " << later);
   REQUIRE(later > 0);
   {
+    // Fewer than the store has, through the setting a user would change.
+    ctp::SystemInfo::Unsetenv("CLIO_TEST_WAL_SHARDS");
+    std::ofstream(ctp::SystemInfo::Getenv("CLIO_SERVER_CONF"), std::ios::app)
+        << "      metadata_log_shards: 1\n";
     clio::run::test::RuntimeServer server;
-    ctp::SystemInfo::Setenv("CLIO_TEST_WAL_SHARDS", "1", 1);
     StartDaemon(&server, work, /*recover=*/true);
     REQUIRE(RunPhase("shard_delete", work) == 0);
     server.Kill();
   }
-  ctp::SystemInfo::Unsetenv("CLIO_TEST_WAL_SHARDS");
   {
     clio::run::test::RuntimeServer server;
     StartDaemon(&server, work, /*recover=*/true);
@@ -1872,6 +1874,12 @@ TEST_CASE("sync result: every client reports a failed write once (#1732)",
   REQUIRE(one.Add(tag, a2));  // a node's next failure replaces its last
   REQUIRE(one.Of(tag).size() == 2);
   REQUIRE(!one.Add(tag, a2));
+  // One without a loss is kept next to the node's loss, not in its place.
+  const clio::run::u64 a3 = clio::cte::core::kFailureNoLoss | (1ull << 48) | 12;
+  REQUIRE(one.Add(tag, a3));
+  REQUIRE(one.Of(tag).size() == 3);
+  REQUIRE(!one.Add(tag, a2));
+  REQUIRE(!one.Add(tag, a3));
   REQUIRE(one.Of(other).empty());
   // A broadcast hands the caller the failures of all nodes.
   SyncTagTask origin;

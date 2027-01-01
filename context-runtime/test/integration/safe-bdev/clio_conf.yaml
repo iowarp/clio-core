@@ -81,7 +81,7 @@ compose:
       dpe_type: "max_bw"
 
   # ---- clio-fs (POSIX filesystem) over the CTE ---------------------------
-  - mod_name: clio_cte_filesystem
+  - mod_name: clio_cte_hash_fs
     pool_name: clio_fs
     pool_query: local
     pool_id: "560.0"

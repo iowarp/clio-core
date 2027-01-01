@@ -94,6 +94,9 @@ inline bool ParsePoolIdString(const std::string &s, clio::run::PoolId *out) {
  *                                  #   start a flush whenever this much new
  *                                  #   dirty data arrived since the last one
  *                                  #   started; 0 = off
+ *   write_around_kb: 0             # write-back only; a new write of at least
+ *                                  #   this many KiB goes to persistent and
+ *                                  #   not into the cache; 0 = off
  *   fallback_to_persistent: true   # write-back: write around when full
  *   flush_pool: "568.0"            # write-back: the pool a flushed range
  *                                  #   lands at on its owner (default: this
@@ -125,6 +128,12 @@ struct PolicyCacheParams {
    *  keeps pace with the writes instead of waiting for the period (or an
    *  fsync). 0 = off. */
   clio::run::u32 flush_dirty_mb_ = 256;
+  /** Write-back: a write of at least this many KiB to a blob this node owns
+   *  and holds no copy of goes straight to persistent. Buffering a stream of
+   *  whole pages costs two memory copies and a read of the volatile core per
+   *  page, and saves no device write. A batch does so when all its records
+   *  qualify. 0 = off: every write is buffered. */
+  clio::run::u32 write_around_kb_ = 0;
   bool fallback_to_persistent_ = true;
   /** Write-back: the pool a flushed range of another node's blob is sent to
    *  on that blob's owner. A cache above this one (the shm cache) lands it
@@ -148,7 +157,8 @@ struct PolicyCacheParams {
     // in the older interposers bought).
     ar(volatile_pool_, persistent_pool_, fill_mode_, fill_hits_,
        evict_mode_, flush_period_ms_, fallback_to_persistent_,
-       flush_fill_pct_, flush_dirty_mb_, flush_pool_, fill_max_size_);
+       flush_fill_pct_, flush_dirty_mb_, flush_pool_, fill_max_size_,
+       write_around_kb_);
   }
 
   /**
@@ -230,6 +240,9 @@ struct PolicyCacheParams {
       }
       if (node["flush_dirty_mb"]) {
         flush_dirty_mb_ = node["flush_dirty_mb"].as<clio::run::u32>();
+      }
+      if (node["write_around_kb"]) {
+        write_around_kb_ = node["write_around_kb"].as<clio::run::u32>();
       }
       if (node["flush_fill_pct"]) {
         flush_fill_pct_ = node["flush_fill_pct"].as<clio::run::u32>();

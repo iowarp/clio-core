@@ -184,13 +184,11 @@ NAV = {
             ("modules/shm-cache.html", "Shared-memory cache"),
             ("modules/write-back.html", "Write-back cache"),
             ("modules/write-through.html", "Write-through cache"),
-            ("modules/cache.html", "Cache"),
             ("modules/replication.html", "Replication"),
             ("modules/compressor.html", "Compressor"),
             ("modules/checkpoint.html", "Checkpoint"),
         ]),
         ("Files and streams", [
-            ("modules/filesystem.html", "Filesystem"),
             ("modules/hash-fs.html", "hash_fs"),
             ("modules/shm-hashfs.html", "shm_hashfs"),
             ("modules/single-fs.html", "single_fs"),

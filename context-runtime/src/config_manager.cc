@@ -568,6 +568,9 @@ void ConfigManager::ParseYAML(YAML::Node &yaml_conf) {
     if (runtime["missing_pool_wait_ms"]) {
       missing_pool_wait_ms_ = runtime["missing_pool_wait_ms"].as<u32>();
     }
+    if (runtime["held_request_wait_ms"]) {
+      held_request_wait_ms_ = runtime["held_request_wait_ms"].as<u32>();
+    }
     if (runtime["first_busy_wait"]) {
       first_busy_wait_ = runtime["first_busy_wait"].as<u32>();
     }

@@ -40,6 +40,21 @@ struct IpcCpu2CpuZmq {
   static bool RecvIn(IpcManager *ipc, u32 &tasks_received);
 
   /**
+   * Answer a TCP/IPC client request that is not going to run (#1760). The
+   * client's task ends with `rc`. The send worker sends the answer.
+   * @param ipc IpcManager
+   * @param mode Client transport (kTcp or kIpc)
+   * @param transport Transport the request arrived on
+   * @param request The received request, not deserialized
+   * @param recv_info The transport's receive info (fd / routing identity)
+   * @param rc The return code for the client's task
+   */
+  static void Refuse(IpcManager *ipc, IpcMode mode,
+                     ctp::lbm::Transport *transport,
+                     const LoadTaskArchive &request,
+                     const ctp::lbm::ClientInfo &recv_info, int rc);
+
+  /**
    * Admit one received TCP/IPC client request: deserialize it, stamp the
    * client's response route on a new Future, and push it onto the ingress
    * lane. Used by RecvIn and by the deferred-request replay (issue #1039).

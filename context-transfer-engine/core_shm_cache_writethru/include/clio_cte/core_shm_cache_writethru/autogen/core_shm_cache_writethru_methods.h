@@ -36,7 +36,8 @@ GLOBAL_CROSS_CONST clio::run::u32 kHomeFlush = 102;
 /** Cached tag size/times (carries a core::GetTagSizeTask; see
  *  wtc::kTagAttrsMethod, which clients use without this header). */
 GLOBAL_CROSS_CONST clio::run::u32 kTagAttrs = 103;
-GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 104;
+GLOBAL_CROSS_CONST clio::run::u32 kWatchPeers = 104;
+GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 105;
 
 /** Method names indexed by id. */
 inline const std::vector<std::string> &GetMethodNames() {
@@ -57,6 +58,7 @@ inline const std::vector<std::string> &GetMethodNames() {
     v[kInvalidate] = "Invalidate";
     v[kHomeFlush] = "HomeFlush";
     v[kTagAttrs] = "TagAttrs";
+    v[kWatchPeers] = "WatchPeers";
     return v;
   }();
   return names;

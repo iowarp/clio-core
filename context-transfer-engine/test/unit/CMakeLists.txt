@@ -1342,77 +1342,6 @@ set_tests_properties(
 )
 endif()  # full interposer stack
 
-# Cache chimod (issue #886 cache/replication split): cache(563) -> core(512)
-# under a plain core client — write-back semantics (ack before primary),
-# overwrite coalescing, SHM fast path served from the cache replica, and
-# miss + re-populate.
-if(TARGET clio_cte_cache_client)
-add_executable(test_cache_interpose test_cache_interpose.cc)
-target_include_directories(test_cache_interpose PRIVATE
-    ${CMAKE_SOURCE_DIR}/context-runtime/test
-    ${CMAKE_SOURCE_DIR}/context-transfer-engine/cache/include
-)
-target_link_libraries(test_cache_interpose
-    clio_cte_core_runtime
-    clio_cte_core_client
-    clio_cte_cache_runtime
-    clio_cte_cache_client
-    clio::run::admin_runtime
-    clio::run::admin_client
-    clio::run::bdev_runtime
-    clio::run::bdev_client
-    ctp::cxx
-    ${CMAKE_THREAD_LIBS_INIT}
-)
-
-add_test(NAME cte_cache_interpose
-    COMMAND test_cache_interpose)
-
-set_tests_properties(
-    cte_cache_interpose
-    PROPERTIES
-        TIMEOUT 300
-        LABELS "unit;cache;cte"
-        ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1"
-)
-
-#------------------------------------------------------------------------------
-# Cache chimod compose-time config (pure, no runtime). CacheConfig::LoadConfig
-# is header-only and is the only cache entry point a deployment's YAML reaches,
-# but test_cache_interpose above composes the pool from a C++ CacheConfig and
-# never parses a line of it. No daemon, no shared memory — runs in
-# milliseconds.
-#------------------------------------------------------------------------------
-add_executable(test_cache_config_units test_cache_config_units.cc)
-target_include_directories(test_cache_config_units PRIVATE
-    ${CMAKE_SOURCE_DIR}/context-runtime/test
-    ${CMAKE_SOURCE_DIR}/context-transfer-engine/cache/include
-)
-# Client-only: the config lives in the header, so the runtime half of the
-# chimod is not needed to parse it.
-target_link_libraries(test_cache_config_units
-    clio_cte_cache_client
-    clio_cte_core_client
-    ctp::cxx
-    ${CMAKE_THREAD_LIBS_INIT}
-)
-
-add_test(NAME cte_cache_config_units
-    COMMAND test_cache_config_units)
-
-set_tests_properties(
-    cte_cache_config_units
-    PROPERTIES
-        TIMEOUT 60
-        LABELS "unit;cache;cte;config"
-        ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
-)
-
-install(TARGETS test_cache_config_units
-    RUNTIME DESTINATION bin
-)
-endif()  # TARGET clio_cte_cache_client
-
 add_executable(test_cte_reorganize_no_loss test_cte_reorganize_no_loss.cc)
 target_include_directories(test_cte_reorganize_no_loss PRIVATE
     ${CMAKE_SOURCE_DIR}/context-runtime/test)
@@ -1450,35 +1379,6 @@ foreach(_phase booking release load)
       LABELS "unit;cte"
       ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1;CLIO_SPACE_PHASE=${_phase}")
 endforeach()
-
-add_executable(test_fs_inode_table test_fs_inode_table.cc)
-target_include_directories(test_fs_inode_table PRIVATE
-    ${CMAKE_SOURCE_DIR}/context-runtime/test
-    ${CMAKE_SOURCE_DIR}/context-transfer-engine/filesystem/include)
-target_link_libraries(test_fs_inode_table
-    clio_cte_core_client
-    ctp::cxx
-    ${CMAKE_THREAD_LIBS_INIT})
-add_test(NAME cte_fs_inode_table COMMAND test_fs_inode_table)
-set_tests_properties(cte_fs_inode_table PROPERTIES
-    TIMEOUT 120
-    LABELS "unit;cte"
-    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
-
-# The fuse_cte fsync decision for a file's unsynced window under clock skew
-# between nodes (#1498): pure, no runtime.
-add_executable(test_fsync_window test_fsync_window.cc)
-target_include_directories(test_fsync_window PRIVATE
-    ${CMAKE_SOURCE_DIR}/context-runtime/test
-    ${CMAKE_SOURCE_DIR}/context-transfer-engine/filesystem/include)
-target_link_libraries(test_fsync_window
-    ctp::cxx
-    ${CMAKE_THREAD_LIBS_INIT})
-add_test(NAME cte_fsync_window COMMAND test_fsync_window)
-set_tests_properties(cte_fsync_window PROPERTIES
-    TIMEOUT 60
-    LABELS "unit;cte"
-    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
 
 add_executable(test_cte_conditional_put test_cte_conditional_put.cc)
 target_include_directories(test_cte_conditional_put PRIVATE
@@ -1664,48 +1564,6 @@ set_tests_properties(
         ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1"
 )
 endif()  # TARGET clio_cte_indexer_client
-
-# Full 4-layer stack (issue #886 cache/replication split): cache(563) ->
-# compressor(562) -> replication(561) -> core(512). A compressed blob KEEPS
-# the SHM fast path via its raw cache replica; the persistent replica holds
-# the stored form marked transformed; evict + refill round-trips.
-if(TARGET clio_cte_cache_client AND TARGET clio_cte_compressor_client
-   AND TARGET clio_cte_replication_client)
-add_executable(test_cache_stack test_cache_stack.cc)
-target_include_directories(test_cache_stack PRIVATE
-    ${CMAKE_SOURCE_DIR}/context-runtime/test
-    ${CMAKE_SOURCE_DIR}/context-transfer-engine/cache/include
-    ${CMAKE_SOURCE_DIR}/context-transfer-engine/compressor/include
-    ${CMAKE_SOURCE_DIR}/context-transfer-engine/replication/include
-)
-target_link_libraries(test_cache_stack
-    clio_cte_core_runtime
-    clio_cte_core_client
-    clio_cte_cache_runtime
-    clio_cte_cache_client
-    clio_cte_compressor_runtime
-    clio_cte_compressor_client
-    clio_cte_replication_runtime
-    clio_cte_replication_client
-    clio::run::admin_runtime
-    clio::run::admin_client
-    clio::run::bdev_runtime
-    clio::run::bdev_client
-    ctp::cxx
-    ${CMAKE_THREAD_LIBS_INIT}
-)
-
-add_test(NAME cte_cache_stack
-    COMMAND test_cache_stack)
-
-set_tests_properties(
-    cte_cache_stack
-    PROPERTIES
-        TIMEOUT 300
-        LABELS "unit;cache;compressor;replicas;cte"
-        ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1"
-)
-endif()  # full 4-layer cache stack
 
 # Policy caches over disconnected volatile/persistent cores.
 if(CLIO_CTE_ENABLE_POLICY_CACHES)
@@ -2581,7 +2439,7 @@ set_tests_properties(cte_tag_names PROPERTIES
 # check over whichever optional modules this build includes.
 add_executable(test_well_known_pool_ids test_well_known_pool_ids.cc)
 target_link_libraries(test_well_known_pool_ids clio_cte_core_client)
-foreach(_wk_mod filesystem replication cache indexer stream checkpoint)
+foreach(_wk_mod hash_fs replication cache indexer stream checkpoint)
   if(TARGET clio_cte_${_wk_mod}_client)
     target_link_libraries(test_well_known_pool_ids clio_cte_${_wk_mod}_client)
     string(TOUPPER "${_wk_mod}" _wk_upper)
@@ -2593,94 +2451,6 @@ add_test(NAME cte_well_known_pool_ids COMMAND test_well_known_pool_ids)
 set_tests_properties(cte_well_known_pool_ids PROPERTIES
     TIMEOUT 30 LABELS "unit;cte")
 
-# fsync through the descriptor layer must reach a persistent tier (#1188).
-# Spawns its own clio_run daemon, composed with a RAM tier over a file tier;
-# UNIX-only: it forks a daemon through RuntimeServer (unistd.h).
-if(UNIX)
-add_executable(test_cfs_fsync_durable
-    test_cfs_fsync_durable.cc
-)
-target_include_directories(test_cfs_fsync_durable PRIVATE
-    ${CMAKE_SOURCE_DIR}/context-runtime/test
-)
-target_compile_definitions(test_cfs_fsync_durable PRIVATE
-    CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
-target_link_libraries(test_cfs_fsync_durable
-    clio_cte_filesystem_client
-    clio_cte_core_client
-    # Config helpers of the client live in the runtime library; keep it after
-    # the client on the link line.
-    clio_cte_core_runtime
-    clio::run::admin_client
-    clio::run::bdev_client
-    ctp::cxx
-    ${CMAKE_THREAD_LIBS_INIT}
-)
-add_dependencies(test_cfs_fsync_durable
-    clio_run
-    clio_cte_core_runtime
-    clio_cte_filesystem_runtime
-    clio_cte_stream_runtime
-    clio_cte_core_persist_write_back_runtime
-    clio_bdev_runtime
-    clio_admin_runtime)
-add_test(NAME cfs_fsync_durable
-    COMMAND test_cfs_fsync_durable
-    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-# Drive the client over the unix-socket IPC transport on macOS, where the
-# local ZMQ control plane does not deliver ClientConnect replies (#482).
-set(_cfs_fsync_durable_env
-    "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1")
-if(APPLE)
-  string(APPEND _cfs_fsync_durable_env ";CLIO_IPC_MODE=ipc")
-endif()
-set_tests_properties(cfs_fsync_durable PROPERTIES
-    RESOURCE_LOCK "clio_runtime"
-    TIMEOUT 180
-    ENVIRONMENT "${_cfs_fsync_durable_env}"
-    LABELS "unit;cte;cfs;msan_skip")
-endif()  # UNIX
-
-# Persistent clio-fs configuration: files survive a graceful stop, and
-# fsynced files survive a killed runtime, across a recovering restart. The
-# write and verify phases run as children of the test binary. Portable: the
-# daemon and the children are spawned through ctp::SystemInfo.
-add_executable(test_cfs_persistence
-    test_cfs_persistence.cc
-)
-target_include_directories(test_cfs_persistence PRIVATE
-    ${CMAKE_SOURCE_DIR}/context-runtime/test
-)
-target_compile_definitions(test_cfs_persistence PRIVATE
-    CLIO_RUN_EXE="$<TARGET_FILE:clio_run>"
-    CFS_PERSIST_TEST_EXE="$<TARGET_FILE:test_cfs_persistence>")
-target_link_libraries(test_cfs_persistence
-    clio_cte_filesystem_client
-    clio_cte_core_client
-    clio_cte_core_runtime
-    clio::run::admin_client
-    clio::run::bdev_client
-    ctp::cxx
-    ${CMAKE_THREAD_LIBS_INIT}
-)
-add_dependencies(test_cfs_persistence
-    clio_run
-    clio_cte_core_runtime
-    clio_cte_replication_runtime
-    clio_cte_core_persist_write_back_runtime
-    clio_cte_core_shm_cache_writethru_runtime
-    clio_cte_stream_runtime
-    clio_cte_filesystem_runtime
-    clio_bdev_runtime
-    clio_admin_runtime)
-add_test(NAME cfs_persistence
-    COMMAND test_cfs_persistence "[persist]"
-    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-set_tests_properties(cfs_persistence PROPERTIES
-    RESOURCE_LOCK "clio_runtime"
-    TIMEOUT 600
-    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
-    LABELS "unit;cte;cfs;persist;msan_skip")
 
 # Freed extents wait for the WAL that drops them (#1605). Daemon and children
 # are spawned like cfs_persistence's.
@@ -2758,19 +2528,3 @@ if(CLIO_CTE_ENABLE_SHM_WTC)
   )
 endif()
 
-# POSIX only: it forks clients and kills them mid-operation (fork, waitpid).
-if(UNIX)
-  add_executable(test_fs_ns_shm test_fs_ns_shm.cc)
-  target_include_directories(test_fs_ns_shm PRIVATE
-      ${CMAKE_SOURCE_DIR}/context-runtime/test
-      ${CMAKE_SOURCE_DIR}/context-transfer-engine/filesystem/include)
-  target_link_libraries(test_fs_ns_shm
-      clio_cte_core_client
-      ctp::cxx
-      ${CMAKE_THREAD_LIBS_INIT})
-  add_test(NAME cte_fs_ns_shm COMMAND test_fs_ns_shm)
-  set_tests_properties(cte_fs_ns_shm PROPERTIES
-      TIMEOUT 120
-      LABELS "unit;cte"
-      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
-endif()

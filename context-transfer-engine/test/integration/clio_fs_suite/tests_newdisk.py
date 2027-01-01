@@ -529,6 +529,9 @@ def _change_root(ctx, home, mode):
   """Give "/" another mode.
   @return the record its home then stores"""
   before, t0 = _root_record(ctx, home), time.time()
+  # Of a new mount the kernel takes root for the owner of "/", and refuses the
+  # chmod itself, until the attributes were asked for once.
+  ctx.ok(home, 'stat', path=ctx.cl.mnt)
   ctx.ok(home, 'chmod', path=ctx.cl.mnt, mode=mode)
   while time.time() - t0 < 90:
     now = _root_record(ctx, home)

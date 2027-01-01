@@ -18,7 +18,9 @@ extern "C" void ctp_copy_kernel_launch(char *dst, const char *src, size_t n,
 #include <chrono>
 #include <thread>
 #include <cstdlib>
+#include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -106,6 +108,8 @@ bool MemBdevTransport::Init(const CreateParams& params,
       }
     }
   }
+
+  InitPopulateAhead();
 
   // Resolve the page allocation policy (see AllocPolicy in bdev_tasks.h).
   //
@@ -339,6 +343,7 @@ void MemBdevTransport::PreallocateRamPages() {
 }
 
 void MemBdevTransport::Destroy() {
+  StopAhead();
 #if CTP_ENABLE_GPU
   {
     // Unpin before the mapping goes away; a registered range must not
@@ -421,7 +426,7 @@ void MemBdevTransport::EnsurePopulated(clio::run::u64 end) {
       target = shm_usable_;
     }
     if (target <= cur) {
-      return;  // range already covered (or mapping exhausted)
+      break;  // range already covered (or mapping exhausted)
     }
     // Claim [cur, target) by CAS, then populate it. Claiming FIRST is what
     // makes this lock-free-safe: population is advisory, so a thread that
@@ -432,24 +437,125 @@ void MemBdevTransport::EnsurePopulated(clio::run::u64 end) {
     if (populated_bytes_.compare_exchange_weak(cur, target,
                                                std::memory_order_acq_rel,
                                                std::memory_order_acquire)) {
-      ctp::SystemInfo::BulkFault(shm_base_ + cur, target - cur);
-#if CTP_ENABLE_GPU
-      // Pin the span we just committed. Unpinned SHM turns every
-      // MemcpyAsync against this tier into a driver-staged SYNCHRONOUS
-      // copy (~2.4 GB/s measured against ~12 GB/s pinned), which was the
-      // whole flush-bench gap vs a raw cudaMemcpy. Spans are disjoint by
-      // the CAS claim above, so no range registers twice. Best-effort: a
-      // GPU-less host just skips it. CLIO_BDEV_NO_PIN=1 opts out (pinning
-      // holds the committed pages in RAM).
-      static const bool no_pin = std::getenv("CLIO_BDEV_NO_PIN") != nullptr;
-      if (!no_pin && ctp::GpuApi::GetDeviceCount() > 0 &&
-          ctp::GpuApi::TryRegisterHostMemory(shm_base_ + cur, target - cur)) {
-        std::lock_guard<std::mutex> lock(pinned_spans_mu_);
-        pinned_spans_.emplace_back(shm_base_ + cur, target - cur);
-      }
-#endif
+      RequestAhead(end);  // the helpers go on past our span meanwhile
+      PopulateSpan(cur, target);
       return;
     }
+  }
+  RequestAhead(end);
+}
+
+void MemBdevTransport::PopulateSpan(clio::run::u64 begin, clio::run::u64 end) {
+  ctp::SystemInfo::BulkFault(shm_base_ + begin, end - begin);
+#if CTP_ENABLE_GPU
+  // Pin the span we just committed. Unpinned SHM turns every
+  // MemcpyAsync against this tier into a driver-staged SYNCHRONOUS
+  // copy (~2.4 GB/s measured against ~12 GB/s pinned), which was the
+  // whole flush-bench gap vs a raw cudaMemcpy. Spans are disjoint by
+  // the caller's CAS claim, so no range registers twice. Best-effort: a
+  // GPU-less host just skips it. CLIO_BDEV_NO_PIN=1 opts out (pinning
+  // holds the committed pages in RAM).
+  static const bool no_pin = std::getenv("CLIO_BDEV_NO_PIN") != nullptr;
+  if (!no_pin && ctp::GpuApi::GetDeviceCount() > 0 &&
+      ctp::GpuApi::TryRegisterHostMemory(shm_base_ + begin, end - begin)) {
+    std::lock_guard<std::mutex> lock(pinned_spans_mu_);
+    pinned_spans_.emplace_back(shm_base_ + begin, end - begin);
+  }
+#endif
+}
+
+void MemBdevTransport::InitPopulateAhead() {
+  populate_ahead_ = 0;
+  ahead_goal_.store(0, std::memory_order_relaxed);
+  ahead_stop_ = false;
+  if (!shm_backed_ || shm_base_ == nullptr || populate_unit_ == 0) {
+    return;
+  }
+#if CTP_ENABLE_GPU
+  // Populating also pins with a GPU present, which belongs on a worker.
+  if (ctp::GpuApi::GetDeviceCount() > 0) {
+    return;
+  }
+#endif
+  populate_ahead_ = kPopulateAheadUnits * populate_unit_;
+  const char *env = std::getenv("CLIO_POPULATE_AHEAD");
+  if (env != nullptr && *env != '\0') {
+    populate_ahead_ = ctp::ConfigParse::ParseSize(env);
+  }
+}
+
+void MemBdevTransport::RequestAhead(clio::run::u64 end) {
+  if (populate_ahead_ == 0) {
+    return;
+  }
+  const clio::run::u64 done = populated_bytes_.load(std::memory_order_acquire);
+  const clio::run::u64 want =
+      std::min<clio::run::u64>(end + populate_ahead_, shm_usable_);
+  // Wake the helpers for whole units only, or for the mapping's last bytes.
+  if (done >= want || (want - done < populate_unit_ && want < shm_usable_)) {
+    return;
+  }
+  clio::run::u64 goal = ahead_goal_.load(std::memory_order_relaxed);
+  do {
+    if (goal >= want) {
+      return;  // somebody asked for as much already
+    }
+  } while (!ahead_goal_.compare_exchange_weak(goal, want,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_relaxed));
+  std::lock_guard<std::mutex> lock(ahead_mu_);
+  if (ahead_stop_) {
+    return;
+  }
+  while (ahead_threads_.size() < static_cast<size_t>(kPopulateThreads)) {
+    ahead_threads_.emplace_back([this] { AheadLoop(); });
+  }
+  ahead_cv_.notify_all();
+}
+
+void MemBdevTransport::AheadLoop() {
+#if defined(__linux__)
+  // The runtime's signals are for its workers.
+  sigset_t all;
+  sigfillset(&all);
+  pthread_sigmask(SIG_BLOCK, &all, nullptr);
+#endif
+  clio::run::u64 cur = populated_bytes_.load(std::memory_order_acquire);
+  while (cur < shm_usable_) {
+    {
+      std::unique_lock<std::mutex> lock(ahead_mu_);
+      ahead_cv_.wait(lock, [this] {
+        return ahead_stop_ || populated_bytes_.load(std::memory_order_acquire) <
+                                  ahead_goal_.load(std::memory_order_acquire);
+      });
+      if (ahead_stop_) {
+        return;
+      }
+    }
+    cur = populated_bytes_.load(std::memory_order_acquire);
+    if (cur >= ahead_goal_.load(std::memory_order_acquire)) {
+      continue;
+    }
+    const clio::run::u64 target = std::min<clio::run::u64>(
+        (cur / populate_unit_ + 1) * populate_unit_, shm_usable_);
+    if (populated_bytes_.compare_exchange_strong(cur, target,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+      PopulateSpan(cur, target);
+    }
+  }
+}
+
+void MemBdevTransport::StopAhead() {
+  std::vector<std::thread> threads;
+  {
+    std::lock_guard<std::mutex> lock(ahead_mu_);
+    ahead_stop_ = true;
+    threads.swap(ahead_threads_);
+  }
+  ahead_cv_.notify_all();
+  for (std::thread &t : threads) {
+    t.join();
   }
 }
 

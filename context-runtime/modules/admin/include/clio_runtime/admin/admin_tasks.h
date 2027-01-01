@@ -246,10 +246,11 @@ struct CreatePoolFields : public clio::run::Task {
     // after it kills a node (and, before dead-node tasks completed at all,
     // what HUNG instead). The pool genuinely exists once any node created it
     // and reported its id; the dead node's container is created when it
-    // rejoins or when recovery redistributes it. Only the network-timeout RC
-    // is forgiven — a real create failure still propagates.
+    // rejoins or when recovery redistributes it. Only the codes for a node that
+    // did not run it (IsPeerLostRc) are forgiven — a real create failure
+    // still propagates.
     if (!new_pool_id_.IsNull() &&
-        GetReturnCode() == clio::run::kRun2RunNetworkTimeoutRC) {
+        clio::run::IsPeerLostRc(GetReturnCode())) {
       SetReturnCode(0);
     }
   }
@@ -487,9 +488,10 @@ struct BaseCreateTask : public CreatePoolFields {
     // node (and, before dead-node tasks completed at all, an infinite hang).
     // The pool genuinely exists once a node created it and reported its id;
     // the dead node's container follows on rejoin or recovery. Only the
-    // network-timeout RC is forgiven — real create failures still propagate.
+    // codes for a node that did not run it (IsPeerLostRc) are forgiven — real
+    // create failures still propagate.
     if (!new_pool_id_.IsNull() &&
-        return_code_ == clio::run::kRun2RunNetworkTimeoutRC) {
+        clio::run::IsPeerLostRc(GetReturnCode())) {
       SetReturnCode(0);
     }
     if (client_ != nullptr) {
@@ -1910,6 +1912,77 @@ struct ListContainersTask : public clio::run::Task {
     }
     for (auto &i : other->pool_ids_) {
       pool_ids_.push_back(i);
+    }
+  }
+};
+
+/**
+ * GetPoolModuleTask - Resolve a pool to the client library of the module
+ * that implements it (issue #1509). A client process loads that library to
+ * talk to the pool without linking, or naming, the module itself.
+ */
+struct GetPoolModuleTask : public clio::run::Task {
+  /** Pool name, or "major.minor" for a pool id */
+  IN clio::run::priv::string pool_name_;
+  /** The pool's id */
+  OUT clio::run::PoolId found_pool_id_;
+  /** The module's library name (PoolInfo::chimod_name_) */
+  OUT clio::run::priv::string chimod_name_;
+  /** Absolute path of the module's client library; empty if none */
+  OUT clio::run::priv::string client_lib_path_;
+
+  /** SHM default constructor */
+  GetPoolModuleTask()
+      : clio::run::Task(),
+        pool_name_(CLIO_PRIV_ALLOC),
+        chimod_name_(CLIO_PRIV_ALLOC),
+        client_lib_path_(CLIO_PRIV_ALLOC) {}
+
+  /** Emplace constructor */
+  explicit GetPoolModuleTask(const clio::run::TaskId &task_node,
+                             const clio::run::PoolId &pool_id,
+                             const clio::run::PoolQuery &pool_query,
+                             const std::string &pool_name)
+      : clio::run::Task(task_node, pool_id, pool_query,
+                        Method::kGetPoolModule),
+        pool_name_(CLIO_PRIV_ALLOC, pool_name),
+        chimod_name_(CLIO_PRIV_ALLOC),
+        client_lib_path_(CLIO_PRIV_ALLOC) {
+    task_id_ = task_node;
+    pool_id_ = pool_id;
+    method_ = Method::kGetPoolModule;
+    task_flags_.Clear();
+    pool_query_ = pool_query;
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
+    Task::SerializeIn(ar);
+    ar(pool_name_);
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
+    Task::SerializeOut(ar);
+    ar(found_pool_id_, chimod_name_, client_lib_path_);
+  }
+
+  void Copy(const ctp::ipc::FullPtr<GetPoolModuleTask> &other) {
+    Task::Copy(other.template Cast<Task>());
+    pool_name_ = other->pool_name_;
+    found_pool_id_ = other->found_pool_id_;
+    chimod_name_ = other->chimod_name_;
+    client_lib_path_ = other->client_lib_path_;
+  }
+
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
+    Task::AggregateOut(other_base);
+    // OUT fields only (issue #915). The first replica that resolved wins.
+    auto replica = other_base.template Cast<GetPoolModuleTask>();
+    if (found_pool_id_.IsNull()) {
+      found_pool_id_ = replica->found_pool_id_;
+      chimod_name_ = replica->chimod_name_;
+      client_lib_path_ = replica->client_lib_path_;
     }
   }
 };

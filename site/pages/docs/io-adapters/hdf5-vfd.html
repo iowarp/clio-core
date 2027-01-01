@@ -53,7 +53,7 @@ hid_t file = H5Fcreate("/scratch/run1/data.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl
 <p>Pass ordinary filesystem paths such as <code>/scratch/run1/data.h5</code>. A name containing <code>clio::</code> is <strong>refused</strong> with an error: the driver is selected by <code>HDF5_DRIVER</code> or <code>H5Pset_fapl_clio</code>, never by the file name, so an application gains CLIO without having any of its paths rewritten.</p>
 
 <h2>4. Turn on the read tier (experimental)</h2>
-<p>The read tier needs a running runtime and is kept in the CLIO filesystem module, so use a configuration that composes both a CTE pool named <code>clio_cte_core</code> and a <code>clio_cte_filesystem</code> pool. Then:</p>
+<p>The read tier needs a running runtime and is kept in a CLIO filesystem pool, reached through GenericFs, so use a configuration that composes a filesystem pool: <code>clio_cte_hash_fs</code>, or another named by <code>CLIO_FS_POOL</code>. Then:</p>
 <pre data-label="shell">
 $ export CLIO_SERVER_CONF=$HOME/clio-hdf5.yaml
 $ build/bin/clio-run start &
