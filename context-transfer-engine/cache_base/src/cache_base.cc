@@ -71,6 +71,8 @@ constexpr int kOwnerRetries = 10;
 constexpr double kOwnerRetryUs = 1000000.0;
 /** Poll period while another task drops clean copies after a rejoin (us). */
 constexpr double kRejoinPollUs = 500.0;
+/** Until a copy that a cache drop could not write back is tried again. */
+constexpr clio::run::u64 kDropRetryNs = 1000000000ull;
 /** How long "volatile is full" is trusted before a put probes it again
  *  (ns): every path that frees space clears it at once, this bounds the
  *  cost of one that does not. */
@@ -184,7 +186,7 @@ void CacheBase::InitCache(const PolicyCacheParams &params,
                           const clio::run::PoolId &self_pool) {
   params_ = params;
   SetTargets(params.volatile_pool_, params.persistent_pool_);
-  seen_held_dead_.store(CLIO_IPC->CacheDropSeq());
+  dropped_seq_.store(CLIO_IPC->CacheDropSeq());
   vol_client_.Init(params.volatile_pool_);
   pers_client_.Init(CorePoolId());
   self_client_.Init(self_pool);
@@ -898,7 +900,7 @@ clio::run::TaskResume CacheBase::Flush(std::string key, clio::run::u32 *rc) {
                                           len, 0, ctp::ipc::ShmPtr<>(buf.shm_),
                                           clio::run::PoolQuery::Local());
       CLIO_CO_AWAIT(get);
-      *rc = get->GetReturnCode();
+      *rc = TestFailFlush() ? 5 : get->GetReturnCode();
       if (*rc == 0 && owner != container_id_) {
         auto landed = SendLand(e.tag_, e.name_, x, buf, owner);
         CLIO_CO_AWAIT(landed);
@@ -957,65 +959,91 @@ clio::run::TaskResume CacheBase::Drop(std::string key, bool flush,
 
 clio::run::TaskResume CacheBase::DropCleanIfHeldDead() {
   CLIO_TASK_BODY_BEGIN
-  {
-    const clio::run::u64 hd = CLIO_IPC->CacheDropSeq();
-    clio::run::u64 seen = seen_held_dead_.load(std::memory_order_acquire);
-    if (hd == seen) {
-      while (rejoin_dropping_.load(std::memory_order_acquire)) {
-        CLIO_CO_AWAIT(clio::run::yield(kRejoinPollUs));
-      }
-      CLIO_CO_RETURN;
+  for (;;) {
+    const bool current = CLIO_IPC->CacheDropSeq() ==
+                         dropped_seq_.load(std::memory_order_acquire);
+    if (current && !DropRetryDue()) CLIO_CO_RETURN;
+    if (rejoin_dropping_.exchange(true, std::memory_order_acq_rel)) {
+      // A pass only for what failed before need not hold this one up.
+      if (current) CLIO_CO_RETURN;
+      CLIO_CO_AWAIT(clio::run::yield(kRejoinPollUs));
+      continue;
     }
-    if (!seen_held_dead_.compare_exchange_strong(seen, hd)) CLIO_CO_RETURN;
-    rejoin_dropping_.store(true, std::memory_order_release);
+    // Read before the pass: what comes later needs another one.
+    const clio::run::u64 seq = CLIO_IPC->CacheDropSeq();
+    if (seq != dropped_seq_.load(std::memory_order_acquire)) {
+      CLIO_CO_AWAIT(DropOutdated(/*all=*/true));
+      dropped_seq_.store(seq, std::memory_order_release);
+    } else if (DropRetryDue()) {
+      CLIO_CO_AWAIT(DropOutdated(/*all=*/false));
+    }
+    rejoin_dropping_.store(false, std::memory_order_release);
+  }
+  CLIO_TASK_BODY_END
+}
+
+bool CacheBase::DropRetryDue() const {
+  const clio::run::u64 at = drop_retry_ns_.load(std::memory_order_acquire);
+  return at != 0 && NowNs() >= at;
+}
+
+std::vector<std::string> CacheBase::OutdatedKeys(bool all) {
+  std::vector<std::string> keys;
+  std::lock_guard<std::mutex> g(mu_);
+  if (!all) {
+    keys.swap(drop_failed_);
+    return keys;
+  }
+  drop_failed_.clear();  // all of them are looked at again
+  keys.reserve(entries_.size());
+  for (const auto &e : entries_) keys.push_back(e.first);
+  return keys;
+}
+
+clio::run::TaskResume CacheBase::DropOutdated(bool all) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    drop_retry_ns_.store(0, std::memory_order_release);
+    std::vector<std::string> keys = OutdatedKeys(all);
     // This node's own blobs written before it was cut off and not flushed
     // yet: a stand-in may have changed them since. Persistent knows, and takes
     // only what is newer (Context::written_at_ns_); then the copies here go
     // like the clean ones (#1592).
     std::vector<FlushKey> mine;
-    for (auto &d : DirtyKeysOf(nullptr)) {
-      FlushKey k{std::move(d.first)};
-      k.owner_ = KeyOwner(k.key_);
-      if (k.owner_ == container_id_) mine.push_back(std::move(k));
+    for (const std::string &key : keys) {
+      FlushKey k{key};
+      k.owner_ = KeyOwner(key);
+      if (k.owner_ == container_id_ && !CopyClean(key)) {
+        mine.push_back(std::move(k));
+      }
     }
     CLIO_CO_AWAIT(FlushWindow(&mine));
-    for (const FlushKey &k : mine) {
-      if (k.rc_ == 0) continue;
-      HLOG(kError, "policy cache: could not flush {} after a peer held this "
-           "node dead (rc {}); it stays buffered", k.key_, k.rc_);
-    }
-    std::vector<std::pair<TagId, std::string>> clean;
-    {
-      std::lock_guard<std::mutex> g(mu_);
-      for (const auto &e : entries_) {
-        if (e.second.dirty_.empty()) {
-          clean.emplace_back(e.second.tag_, e.second.name_);
-        }
-      }
-    }
     size_t dropped = 0;
-    for (const auto &c : clean) {
-      const std::string key = Key(c.first, c.second);
+    std::vector<std::string> failed;
+    for (const std::string &key : keys) {
       CLIO_CO_AWAIT(Lock(key));
-      bool still_clean = false;
-      {
-        std::lock_guard<std::mutex> g(mu_);
-        auto it = entries_.find(key);
-        still_clean = it != entries_.end() && it->second.dirty_.empty();
-      }
-      if (still_clean) {
-        CLIO_CO_AWAIT(DropVolatile(c.first, c.second));
-        ++dropped;
+      // Written again since the flush above, or that failed: once more, now
+      // that nobody can write it in between (#1804). Dirty copies of other
+      // nodes' blobs stay; their owner decides about them.
+      clio::run::u32 rc = 0;
+      if (CopyClean(key) || KeyOwner(key) == container_id_) {
+        CLIO_CO_AWAIT(Drop(key, /*flush=*/true, &rc));
+        if (rc == 0) ++dropped;
       }
       Unlock(key);
+      if (rc == 0) continue;
+      HLOG(kError, "policy cache: could not flush {} after a peer held this "
+           "node dead (rc {}); it stays buffered, and is tried again",
+           key, rc);
+      failed.push_back(key);
     }
-    {
+    if (!failed.empty()) {
       std::lock_guard<std::mutex> g(mu_);
-      NoteSpaceFreed();
+      drop_failed_ = std::move(failed);
+      drop_retry_ns_.store(NowNs() + kDropRetryNs, std::memory_order_release);
     }
-    rejoin_dropping_.store(false, std::memory_order_release);
     HLOG(kWarning, "policy cache: a peer held this node dead; dropped {} "
-         "clean volatile copies (failover may have changed them elsewhere)",
+         "volatile copies (failover may have changed them elsewhere)",
          dropped);
   }
   CLIO_CO_RETURN;
