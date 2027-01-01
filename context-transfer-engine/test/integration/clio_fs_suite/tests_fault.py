@@ -886,6 +886,17 @@ def _missing_creates(ctx, reader, dirs, acked):
   return [p for ps in acked for p in ps if p not in have]
 
 
+def _await_creates(ctx, dirs, acked, timeout):
+  """Wait until node 0 lists every acknowledged create.
+  @return the ones still missing after `timeout` s"""
+  t0 = time.time()
+  while True:
+    miss = _missing_creates(ctx, 0, dirs, acked)
+    if not miss or time.time() - t0 > timeout:
+      return miss
+    time.sleep(3)
+
+
 @test('create_storm_home_loss', 'fault', min_nodes=3, redeploy_after=True,
       timeout=3600, needs_replication=True)
 def t_create_storm_home_loss(ctx):
@@ -942,7 +953,11 @@ def t_standin_restarted_then_home_dies(ctx):
   over to the stand-in, which must notice the death and serve them: every
   directory lists, with every acknowledged create in it. A second listing,
   well after every node has declared the death, tells "unreadable" from
-  "lost" if the first one fails."""
+  "lost" if the first one fails.
+
+  The home may die before the stand-in has caught up with the creates it
+  missed. Then it must refuse those directories, not list fewer files (#1691),
+  and all of them must be there once the home is back."""
   n = len(ctx.hosts)
   standin, home = n - 1, n - 2  # standin is the successor of home
   dirs = [f'd{j}' for j in range(4 * n)]  # blocks on every home
@@ -980,6 +995,12 @@ def t_standin_restarted_then_home_dies(ctx):
   ctx.metrics['missing_first'] = len(miss)
   if miss:
     time.sleep(45)  # every node has long declared the home dead
+    refused = [d for d in dirs if re.search(r'Errno (5|112)\]', str(
+        ctx.call(0, 'listdir', path=ctx.p(d)).get('err')))]
+    ctx.metrics['refused_dirs'] = len(refused)
+    if refused and all(p.split('/')[-2] in refused for p in miss):
+      _bring_back(ctx, home)
+      miss = _await_creates(ctx, dirs, acked, 60)
     later = _missing_creates(ctx, 0, dirs, acked)
     ctx.metrics['missing_after_45s'] = len(later)
     ctx.check(not later, f'{len(later)} acknowledged creates gone while '
