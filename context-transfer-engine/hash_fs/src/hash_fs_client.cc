@@ -610,7 +610,8 @@ static clio::cte::core::KnownFailures &ReportedFailures() {
 
 int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
                            clio::run::u64 *liveness_change_ns,
-                           std::vector<clio::run::u64> *dropped, bool *open) {
+                           std::vector<clio::run::u64> *dropped, bool *open,
+                           clio::run::u32 flags) {
   if (open != nullptr) *open = false;
   if (lost_node != nullptr) *lost_node = false;
   if (liveness_change_ns != nullptr) *liveness_change_ns = 0;
@@ -622,7 +623,7 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   if (TestFsyncNoSpace()) return -ENOSPC;
   const std::vector<clio::run::u64> known = ReportedFailures().Of(tag);
   auto fut = cte_c->AsyncSyncTag(tag, clio::run::PoolQuery::Broadcast(), -1,
-                                 &known);
+                                 &known, flags);
   fut.Wait();
   const bool deferred = fut->deferred_ != 0;
   g_fsync_deferred.store(deferred ? 1 : 0, std::memory_order_relaxed);
@@ -843,6 +844,43 @@ bool Client::UnlandedNote(const clio::cte::core::TagId &tag,
   return false;
 }
 
+namespace {
+/**
+ * Asks the shared-memory cache, once per wait, to land one file's buffered
+ * writes ahead of other files' (core::kSyncLandOnly). Without it a small
+ * file's page waits behind everything buffered before it, seconds of other
+ * files' data under heavy writes (#1821). It only sets the order: the waiter
+ * still checks that its pages landed. Big files landing at the same time are
+ * answered together (core::kSyncTogether).
+ */
+class LandFirst {
+ public:
+  LandFirst(clio::cte::core::Client *cte, const clio::cte::core::TagId &tag)
+      : cte_(cte), tag_(tag) {}
+  LandFirst(const LandFirst &) = delete;
+  LandFirst &operator=(const LandFirst &) = delete;
+  /** Reaps the request: it ends once the writes it saw have landed. */
+  ~LandFirst() {
+    if (asked_) task_.Wait();
+  }
+  /** Send the request, unless this wait already did or no cache is there. */
+  void Ask() {
+    if (asked_ || !cte_->HasCache()) return;
+    asked_ = true;
+    task_ = cte_->AsyncSyncTag(tag_, clio::run::PoolQuery::Local(), -1,
+                               nullptr,
+                               clio::cte::core::kSyncLandOnly |
+                                   clio::cte::core::kSyncTogether);
+  }
+
+ private:
+  clio::cte::core::Client *cte_;
+  clio::cte::core::TagId tag_;
+  bool asked_ = false;
+  clio::run::Future<clio::cte::core::SyncTagTask> task_;
+};
+}  // namespace
+
 int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return 0;
   // The span stays noted while this barrier waits: every concurrent fsync
@@ -891,6 +929,7 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
     }
   } tr{trace, t0};
   auto t_progress = std::chrono::steady_clock::now();
+  LandFirst first(cte, tag);
   for (clio::run::u64 pg = span.first; pg <= span.last; ++pg) {
     const std::string name = PageName(pg * kFsPageSize);
     // The flusher's worker may be parked (a put wakes nothing): wake it on
@@ -906,6 +945,7 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
       }
       if (since_kick < 0 || since_kick >= kKickEveryPolls) {
         cte->KickCacheFlusher();
+        if (since_kick >= kKickEveryPolls) first.Ask();  // waited ~1 ms
         since_kick = 0;
       }
       ++since_kick;
@@ -1051,6 +1091,20 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
   return 0;
 }
 
+int Client::HandOverTag(const clio::cte::core::TagId &tag) {
+  SyncVerdict v;
+  const int rc = SyncTagDurable(tag, &v.lost_node, &v.liveness_ns, &v.dropped,
+                                &v.open, clio::cte::core::kSyncHandOver);
+  if (rc != 0) return rc;
+  if (DropsTake(tag, v.dropped)) {
+    HLOG(kError, "clio-fs: fsync of tag {}.{}: a write buffered by a node that "
+         "was cut off was dropped for a newer one; reporting EIO (#1592)",
+         tag.major_, tag.minor_);
+    return -EIO;
+  }
+  return 0;
+}
+
 int Client::SyncDurable(const clio::cte::core::TagId &tag,
                         const std::string &dir, bool *peer_lost) {
   // The size first. If its home dies before the record is stored, the
@@ -1069,6 +1123,12 @@ int Client::SyncDurable(const clio::cte::core::TagId &tag,
     }
     TestFsyncGap();
   }
+  // The directory goes first, and only down to the cores: the file's sync
+  // below ends in a commit of everything each core has, whichever tag it
+  // names, so one commit makes both durable. A second one for the directory
+  // cost as many drive flushes again (#1821).
+  const auto parent = TagOfPath(dir, /*want_dir=*/true);
+  const int dir_rc = tag.IsNull() ? 0 : HandOverTag(parent);
   int rc = SyncTagWindow(tag, peer_lost);
   if (rc != 0) return rc;
   if (FsyncDeferred()) return 0;
@@ -1082,7 +1142,8 @@ int Client::SyncDurable(const clio::cte::core::TagId &tag,
   //   (ba1e2ce4a), inode records are xattrs replicated before the ack;
   // - the orphan list is written by a drain tick that SyncMeta never forced;
   //   it only bounds storage leaked by a crash.
-  return SyncTagWindow(TagOfPath(dir, /*want_dir=*/true), peer_lost);
+  // Without a file tag nothing was committed above.
+  return tag.IsNull() ? SyncTagWindow(parent, peer_lost) : dir_rc;
 }
 
 int Client::SyncMetaDurable() {

@@ -46,6 +46,7 @@
 
 #include <clio_runtime/clio_runtime.h>
 #include <clio_runtime/admin/admin_tasks.h>
+#include <clio_cte/core/big_sync.h>
 #include <clio_cte/core/blob_batch.h>
 #include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
@@ -68,6 +69,11 @@ GLOBAL_CROSS_CONST clio::run::u32 kCopiesFlushDrop = 1;  ///< flush, then drop
 GLOBAL_CROSS_CONST clio::run::u32 kCopiesFlush = 2;      ///< flush, keep
 /** Highest method id + 1 across the policy cache modules. */
 GLOBAL_CROSS_CONST clio::run::u32 kCacheMaxMethodId = 101;
+
+/** FlushDataTask::target_persistence_level_ of a flush this cache starts by
+ *  itself (periodic, or enough dirty data): it may leave blobs with holes for
+ *  a later one. Any other caller gets every dirty byte flushed. */
+GLOBAL_CROSS_CONST int kBackgroundFlush = -1;
 
 /** A byte range [first, second) of a blob. */
 using Extent = std::pair<clio::run::u64, clio::run::u64>;
@@ -278,6 +284,26 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     std::vector<Extent> dirty_;    ///< ranges newer than persistent
     clio::run::u64 last_ns_ = 0;   ///< LRU
     clio::run::u64 written_ns_ = 0;  ///< last write to dirty_ (steady clock)
+    clio::run::u64 stored_end_ = 0;  ///< end of what this copy flushed so far
+    /**
+     * @return whether flushing dirty_ leaves a gap nobody wrote yet, as far
+     *         as this copy knows. The persistent core fills such a gap with
+     *         zeros, and the bytes that belong there are written over them.
+     */
+    bool HasHole() const {
+      clio::run::u64 end = stored_end_;
+      for (const Extent &x : dirty_) {
+        if (x.first > end) return true;
+        end = std::max(end, x.second);
+      }
+      return false;
+    }
+    /** @return how many bytes dirty_ covers */
+    clio::run::u64 DirtyBytes() const {
+      clio::run::u64 sum = 0;
+      for (const Extent &x : dirty_) sum += x.second - x.first;
+      return sum;
+    }
     /** @return the context to write dirty_ to persistent with */
     core::Context FlushCtx() const {
       core::Context ctx;
@@ -537,6 +563,13 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    *  tag, or all), sorted by key. */
   std::vector<std::pair<std::string, clio::run::u64>> DirtyKeysOf(
       const TagId *tag);
+  /**
+   * The blobs a background flush leaves for a later one: those with a hole
+   * (Entry::HasHole) and a recent write, the last written first.
+   * @param max_bytes dirty bytes they may hold together (0: leave none)
+   * @return their keys
+   */
+  std::set<std::string> BlobsToLeave(clio::run::u64 max_bytes);
   /** One dirty range of a flush in flight (FlushAll). */
   struct FlushOp {
     size_t key_ = 0;  ///< index into the flush's FlushKey list
@@ -559,6 +592,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u32 owner_ = 0;  ///< its owner
     clio::run::u64 bytes_ = 0;  ///< bytes of the dirty ranges it queued
     bool flushed_ = false;      ///< every range landed: the blob is durable
+    bool locked_ = false;       ///< its lock was taken when it was added
   };
   /** One range on its way out of volatile into a LandBatch's buffer. */
   struct LandGet {
@@ -623,7 +657,8 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   clio::run::TaskResume AbsorbBatchFast(
       clio::run::shared_ptr<core::MultiPutBlobTask> task, bool *done);
   /**
-   * Lock a dirty blob of a flush and queue its dirty ranges. A blob with
+   * Lock a dirty blob of a flush (unless FlushKey::locked_) and queue its
+   * dirty ranges. A blob with
    * nothing dirty by then is unlocked again at once.
    * @param keys the flush's blobs
    * @param i the blob to open
@@ -649,9 +684,14 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @param rc set to the first failure, else 0
    * @param stats when not null: the blobs and bytes this call made durable
    *        (added to, not reset)
+   * @param may_leave dirty bytes of blobs with holes it may leave for a later
+   *        flush (BlobsToLeave); 0: everything is flushed
+   * @param left when not null: set when it left any
    */
   clio::run::TaskResume FlushAll(TagId tag, bool all_tags, clio::run::u32 *rc,
-                                 FlushStats *stats = nullptr);
+                                 FlushStats *stats = nullptr,
+                                 clio::run::u64 may_leave = 0,
+                                 bool *left = nullptr);
   /**
    * Add the blobs of a flush that landed (FlushKey::flushed_) to the stats
    * and to the cache's counters.
@@ -669,13 +709,17 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   void TraceRound(const std::vector<FlushKey> &away,
                   const std::vector<FlushKey> &here, clio::run::u64 start_ns);
   /**
-   * Join the shared "flushall" round (every dirty copy of this container):
-   * the periodic flush, fill-level flushes, stop flushes and Destroy share it.
+   * Join the shared round that flushes every dirty copy of this container:
+   * fill-level flushes, stop flushes and Destroy share it. The flushes this
+   * cache starts by itself (kBackgroundFlush) share another one, which may
+   * leave blobs with holes for later (BlobsToLeave).
    * @param rc set to the round's result
    * @param stats set to the round's flushed blobs and bytes
+   * @param background join the round that may leave blobs
    */
   clio::run::TaskResume FlushEverythingShared(clio::run::u32 *rc,
-                                              FlushStats *stats);
+                                              FlushStats *stats,
+                                              bool background = false);
   /**
    * Flush everything dirty here until nothing is left, bounded in rounds, for
    * a write-back Destroy (BeginDrain must have run). With no_flush only the
@@ -740,9 +784,19 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     std::deque<FlushOp> putting_;  ///< being written to persistent
     size_t next_key_ = 0;          ///< the next blob to lock
     clio::run::u64 held_ = 0;      ///< I/O buffer bytes in flight
+    clio::run::u64 join_until_ns_ = 0;  ///< newly written blobs join until then
+    clio::run::u64 joined_ns_ = 0;      ///< when FlushJoinNew last looked
     /** Time spent filling (locks), waiting for reads and for writes. */
     clio::run::u64 fill_ns_ = 0, read_ns_ = 0, write_ns_ = 0;
   };
+  /**
+   * Whether a flush may start another write. The limit is shared by every
+   * flush of this container: when many files are synced at once, one limit
+   * each queued thousands of writes on the drive and halved its speed.
+   * @param p the flush
+   * @return true if the shared limit has room, or \a p has nothing in flight
+   */
+  bool FlushHasRoom(const FlushPipe &p) const;
   /** Start reads out of volatile until the window is full. */
   clio::run::TaskResume FlushFill(FlushPipe *p);
   /** Send the ranges read out of volatile on to persistent; waits for the
@@ -762,8 +816,20 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * another container owns (FlushKey::foreign_) land on their owner; the
    * others are written to persistent here.
    * @param keys the blobs, in key order; their rc_ receive the results
+   * @param join_new also flush blobs written meanwhile, for up to kFlushJoinNs
+   *        (they are added to keys), so that the drive does not run dry
+   *        between two flushes
    */
-  clio::run::TaskResume FlushWindow(std::vector<FlushKey> *keys);
+  clio::run::TaskResume FlushWindow(std::vector<FlushKey> *keys,
+                                    bool join_new = false);
+  /**
+   * Add blobs that became dirty since a flush started to it, as many as its
+   * window has room for. Only blobs at home here whose lock is free are taken,
+   * locked: the flush holds other locks out of key order by then, and must
+   * not wait for one. Ones written just now are left: more may follow.
+   * @param p the window; every blob it started with was opened
+   */
+  void FlushJoinNew(FlushPipe *p);
   /**
    * @param key a cached blob
    * @return the container that owns it (this one when it is not cached)
@@ -774,6 +840,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * share one flush (see JoinRound).
    */
   clio::run::TaskResume FlushTagShared(TagId tag, clio::run::u32 *rc);
+  /**
+   * A big file's sync has written its data: before it commits, wait for the
+   * other big ones that are still writing (core::BigSyncs::ShouldWait).
+   * @param limit_ns how long at most (core::SyncWaitLimitNs)
+   */
+  clio::run::TaskResume AwaitBigSyncs(clio::run::u64 limit_ns);
   /**
    * Join the shared work named `id`: at most one round of it runs at a
    * time, and every caller that arrives while a round runs shares the NEXT
@@ -1005,6 +1077,11 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @return true when this container holds a dirty copy of one of its blobs
    */
   bool TagDirty(const TagId &tag);
+  /**
+   * @param tag a tag
+   * @return bytes of it buffered here that are not in the persistent tier
+   */
+  clio::run::u64 TagDirtyBytes(const TagId &tag);
   /** Copies kept on the eviction list between scans. */
   static constexpr size_t kVictimQueue = 256;
   /** Eviction list (RefillVictims / TakeVictim). Guarded by mu_. */
@@ -1046,6 +1123,10 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /** Dirty bytes written since the last triggered flush started
    *  (flush_dirty_mb). */
   std::atomic<clio::run::u64> dirty_since_flush_{0};
+  /** Ranges all flushes together have in flight (FlushHasRoom). */
+  std::atomic<size_t> flush_out_{0};
+  /** Files of core::kMediumSyncBytes or more being written for a sync. */
+  core::BigSyncs big_syncs_;
   /** Guards rounds_ only: waiters poll it, and must not hold up the
    *  entry map (mu_) while they do. */
   std::mutex round_mu_;

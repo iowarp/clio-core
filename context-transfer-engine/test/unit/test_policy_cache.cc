@@ -40,6 +40,7 @@
  *   566.0 write-through, 567.0 write-back (fallback on, no periodic flush),
  *   568.0 write-back with fallback_to_persistent: false,
  *   571.0 write-back with write_around_kb 64,
+ *   572.0 write-back with flush_dirty_mb 1 (continuous flushing),
  *   569.0 write-back with flush_fill_pct 50 over its own volatile core 595.0,
  *   570.0 write-back with flush_fill_pct 100 over its own volatile core 596.0
  *         (the fill-trigger tests: their flushes cannot disturb the others).
@@ -50,6 +51,8 @@
 #include <iostream>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/cache_base/cache_base.h>
+#include <clio_cte/core/big_sync.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_config.h>
 #include <clio_cte/core/core_tasks.h>
@@ -85,6 +88,8 @@ static const clio::run::PoolId kBackPool(567, 0);
 static const clio::run::PoolId kStrictPool(568, 0);
 /** Write-back cache that writes 64 KiB and more around, over kVolatilePool. */
 static const clio::run::PoolId kAroundPool(571, 0);
+/** Write-back cache that flushes continuously, over kVolatilePool. */
+static const clio::run::PoolId kFlowPool(572, 0);
 /** Write-back cache with the fill trigger at kFillPct, over kFillVolPool. */
 static const clio::run::PoolId kFillPool(569, 0);
 /** Write-back cache with the fill trigger at 100%, over kWedgeVolPool. */
@@ -125,6 +130,7 @@ struct Paths {
   std::string wedge_log = dir + "/policy_cache_wedge_log";
   std::string size_fail = dir + "/policy_cache_size_fail";
   std::string flush_fail = dir + "/policy_cache_flush_fail";
+  std::string flush_hold = dir + "/policy_cache_flush_hold";
 };
 
 /** Remove every file under the test dir whose name starts with `prefix`. */
@@ -277,6 +283,8 @@ class PolicyCacheFixture {
                             p_.size_fail.c_str(), 1);
     ctp::SystemInfo::Setenv("CLIO_TEST_CACHE_FLUSH_FAIL_FILE",
                             p_.flush_fail.c_str(), 1);
+    ctp::SystemInfo::Setenv("CLIO_TEST_HOLD_FLUSH_FILE",
+                            p_.flush_hold.c_str(), 1);
     REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, true));
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     REQUIRE(clio::cte::core::CLIO_CTE_CLIENT_INIT());
@@ -294,9 +302,10 @@ class PolicyCacheFixture {
       f.Wait();
       REQUIRE(f->GetReturnCode() == 0);
     }
-    for (int kind = 0; kind < 3; ++kind) {
+    for (int kind = 0; kind < 4; ++kind) {
       const bool strict = kind == 1;
       const bool around = kind == 2;
+      const bool flow = kind == 3;
       clio::cte::core_persist_write_back::Client c;
       clio::cte::core_persist_write_back::WriteBackCacheConfig params;
       params.volatile_pool_ = kVolatilePool;
@@ -309,13 +318,20 @@ class PolicyCacheFixture {
       // checks: whether a write is on persistent yet depends on the clock.
       params.flush_period_ms_ = 0;
       params.flush_fill_pct_ = 0;
-      params.flush_dirty_mb_ = 0;
+      params.flush_dirty_mb_ = flow ? 1 : 0;
       params.fallback_to_persistent_ = !strict;
       params.write_around_kb_ = around ? 64 : 0;
       auto f = c.AsyncCreateCache(
           clio::run::PoolQuery::Local(),
-          around ? "policy_around" : strict ? "policy_strict" : "policy_back",
-          around ? kAroundPool : strict ? kStrictPool : kBackPool, params);
+          flow     ? "policy_flow"
+          : around ? "policy_around"
+          : strict ? "policy_strict"
+                   : "policy_back",
+          flow     ? kFlowPool
+          : around ? kAroundPool
+          : strict ? kStrictPool
+                   : kBackPool,
+          params);
       f.Wait();
       REQUIRE(f->GetReturnCode() == 0);
     }
@@ -541,10 +557,16 @@ TEST_CASE("Write-back: a partial write past a persistent blob's end",
   REQUIRE(Get(kPersistentPool, tag, "g0", 0, want.size()) == want);
 }
 
-TEST_CASE("Write-back: concurrent partial writes under eviction are exact",
-          "[cte][policy_cache][write_back][stress]") {
+/**
+ * Write shuffled chunks of many blobs from several threads, then compare every
+ * blob through the cache and, once flushed, on persistent.
+ * @param pool the write-back cache
+ * @param tag_name a tag of this case's own
+ */
+static void CheckPartialWritesExact(const clio::run::PoolId &pool,
+                                    const std::string &tag_name) {
   Fixture();
-  const TagId tag = MakeTag("pc_wb_partial_stress");
+  const TagId tag = MakeTag(tag_name);
   // 48 x 1 MiB blobs >> the 8 MiB volatile core: every blob is created,
   // evicted (flush first), re-fetched and falls back to persistent while
   // other threads write other ranges of the same blobs.
@@ -569,7 +591,7 @@ TEST_CASE("Write-back: concurrent partial writes under eviction are exact",
     threads.emplace_back([&] {
       for (size_t i; (i = next.fetch_add(1)) < work.size();) {
         const auto [b, c] = work[i];
-        if (Put(kBackPool, tag, "s" + std::to_string(b), c * kChunk,
+        if (Put(pool, tag, "s" + std::to_string(b), c * kChunk,
                 chunk_bytes(b, c)) != 0) {
           put_fail.fetch_add(1);
         }
@@ -585,13 +607,13 @@ TEST_CASE("Write-back: concurrent partial writes under eviction are exact",
   };
   int bad_cache = 0;
   for (int b = 0; b < kBlobs; ++b) {
-    if (Get(kBackPool, tag, "s" + std::to_string(b), 0, kBlob) != expect(b)) {
+    if (Get(pool, tag, "s" + std::to_string(b), 0, kBlob) != expect(b)) {
       ++bad_cache;
     }
   }
   INFO("blobs read back wrong through the cache: " << bad_cache);
   REQUIRE(bad_cache == 0);
-  REQUIRE(FlushCache(kBackPool) == 0);
+  REQUIRE(FlushCache(pool) == 0);
   int bad_pers = 0;
   for (int b = 0; b < kBlobs; ++b) {
     if (Get(kPersistentPool, tag, "s" + std::to_string(b), 0, kBlob) !=
@@ -601,10 +623,123 @@ TEST_CASE("Write-back: concurrent partial writes under eviction are exact",
   }
   INFO("blobs wrong on persistent after the flush: " << bad_pers);
   REQUIRE(bad_pers == 0);
-  DropTag(kBackPool, tag);
+  DropTag(pool, tag);
   for (int b = 0; b < kBlobs; ++b) {
     REQUIRE(SizeOn(kVolatilePool, tag, "s" + std::to_string(b)) == -1);
   }
+}
+
+TEST_CASE("Write-back: concurrent partial writes under eviction are exact",
+          "[cte][policy_cache][write_back][stress]") {
+  CheckPartialWritesExact(kBackPool, "pc_wb_partial_stress");
+}
+
+TEST_CASE("Write-back: partial writes under continuous flushing are exact",
+          "[cte][policy_cache][write_back][stress]") {
+  CheckPartialWritesExact(kFlowPool, "pc_wb_flow_stress");
+}
+
+/**
+ * Write a blob while a flush of another one is held up, and return how many
+ * blobs that flush made durable.
+ * @param pool the write-back cache
+ * @param tag_name a tag of this case's own
+ * @param late_bytes size of the blob written meanwhile
+ * @param cached receives whether that blob was dirty in the cache: it goes
+ *        straight to the persistent pool when the volatile one is full, as an
+ *        earlier case's deletes may leave it for a while
+ */
+static clio::run::u64 FlushedWithLateWriteOnce(const clio::run::PoolId &pool,
+                                               const std::string &tag_name,
+                                               size_t late_bytes,
+                                               bool *cached) {
+  auto *fx = Fixture();
+  const TagId tag = MakeTag(tag_name);
+  const std::string early = Payload(4096, 'e'), late = Payload(late_bytes, 'l');
+  REQUIRE(FlushCache(pool) == 0);  // nothing of earlier cases is dirty
+  REQUIRE(Put(pool, tag, "early", 0, early) == 0);
+  { std::ofstream f(fx->p_.flush_hold); }
+  clio::cte::core::Client c(pool);
+  auto flush = c.AsyncFlushData(clio::run::PoolQuery::Local(), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const clio::run::u32 put = Put(pool, tag, "late", 0, late);
+  *cached = SizeOn(kPersistentPool, tag, "late") == -1 &&
+            SizeOn(kPersistentPool, tag, "early") == -1;
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  fs::remove(fx->p_.flush_hold);
+  flush.Wait();
+  REQUIRE(put == 0);
+  REQUIRE(flush->GetReturnCode() == 0);
+  const clio::run::u64 blobs = flush->blobs_flushed_;
+  REQUIRE(FlushCache(pool) == 0);
+  REQUIRE(Get(kPersistentPool, tag, "early", 0, early.size()) == early);
+  REQUIRE(Get(kPersistentPool, tag, "late", 0, late.size()) == late);
+  DropTag(pool, tag);
+  return blobs;
+}
+
+/** FlushedWithLateWriteOnce, again until both blobs fit into the cache. */
+static clio::run::u64 FlushedWithLateWrite(const clio::run::PoolId &pool,
+                                           const std::string &tag_name,
+                                           size_t late_bytes) {
+  for (int i = 0; i < 50; ++i) {
+    bool cached = false;
+    const clio::run::u64 blobs = FlushedWithLateWriteOnce(
+        pool, tag_name + std::to_string(i), late_bytes, &cached);
+    if (cached) return blobs;
+    INFO("the volatile pool was full; flushed " << blobs << ", trying again");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return 0;
+}
+
+TEST_CASE("Write-back: a blob written during a continuous flush joins it",
+          "[cte][policy_cache][write_back]") {
+  REQUIRE(FlushedWithLateWrite(kFlowPool, "pc_wb_flow_join", 65536) == 2);
+  // Small blobs wait for the next flush: many are written again and again.
+  REQUIRE(FlushedWithLateWrite(kFlowPool, "pc_wb_flow_small", 4096) == 1);
+  // Without continuous flushing a flush takes what was dirty at its start.
+  REQUIRE(FlushedWithLateWrite(kBackPool, "pc_wb_no_join", 65536) == 1);
+}
+
+TEST_CASE("Write-back: a background flush leaves a blob with a hole",
+          "[cte][policy_cache][write_back]") {
+  // Persistent would fill the hole with zeros, and the late writer's bytes
+  // would go over them. Only the cache's own flushes wait for it.
+  Fixture();
+  const TagId tag = MakeTag("pc_wb_hole");
+  const std::string part = Payload(4096, 'p');
+  const long long two = 2 * static_cast<long long>(part.size());
+  auto background = [] {
+    clio::cte::core::Client c(kBackPool);
+    auto f = c.AsyncFlushData(clio::run::PoolQuery::Local(),
+                              clio::cte::cache_base::kBackgroundFlush);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  };
+  REQUIRE(FlushCache(kBackPool) == 0);
+  for (const char *name : {"filled", "synced"}) {
+    REQUIRE(Put(kBackPool, tag, name, part.size(), part) == 0);
+  }
+  REQUIRE(Put(kBackPool, tag, "whole", 0, part) == 0);
+  background();
+  REQUIRE(SizeOn(kPersistentPool, tag, "whole") == two / 2);
+  REQUIRE(SizeOn(kPersistentPool, tag, "filled") == -1);
+  REQUIRE(SizeOn(kPersistentPool, tag, "synced") == -1);
+  // Filled, it goes with the next one.
+  REQUIRE(Put(kBackPool, tag, "filled", 0, part) == 0);
+  background();
+  REQUIRE(Get(kPersistentPool, tag, "filled", 0, two) == part + part);
+  REQUIRE(SizeOn(kPersistentPool, tag, "synced") == -1);
+  // A caller's flush takes it as it is; the hole reads as zeros.
+  REQUIRE(FlushCache(kBackPool) == 0);
+  REQUIRE(Get(kPersistentPool, tag, "synced", 0, two) ==
+          std::string(part.size(), '\0') + part);
+  // Appending to what is stored makes no hole.
+  REQUIRE(Put(kBackPool, tag, "filled", two, part) == 0);
+  background();
+  REQUIRE(SizeOn(kPersistentPool, tag, "filled") == two + two / 2);
+  DropTag(kBackPool, tag);
 }
 
 TEST_CASE("Write-back: a batch of partial writes is absorbed",
@@ -806,6 +941,51 @@ TEST_CASE("Write-back: SyncTag flushes the tag's dirty copies",
   f.Wait();
   REQUIRE(f->GetReturnCode() == 0);
   REQUIRE(Get(kPersistentPool, tag, "s0", 0, v.size()) == v);
+}
+
+TEST_CASE("Big files synced together wait for the right ones",
+          "[cte][policy_cache][big_sync]") {
+  using clio::cte::core::BigSyncs;
+  using clio::cte::core::kBigSyncGroupNs;
+  using clio::cte::core::kBigSyncMaxWaitNs;
+  const clio::run::u64 done = 1000 * kBigSyncMaxWaitNs;
+  BigSyncs all;
+  REQUIRE(!all.ShouldWait(done, done));  // nobody else
+  all.Start(done - 5);
+  all.Start(done + kBigSyncGroupNs);      // starts a little later
+  all.Start(done + kBigSyncGroupNs + 1);  // a later group
+  REQUIRE(all.ShouldWait(done, done));
+  all.End(done - 5);
+  REQUIRE(all.ShouldWait(done, done));
+  REQUIRE(all.ShouldWait(done, done + kBigSyncMaxWaitNs - 1));
+  REQUIRE(!all.ShouldWait(done, done + kBigSyncMaxWaitNs));  // long enough
+  all.End(done + kBigSyncGroupNs);
+  REQUIRE(!all.ShouldWait(done, done));  // later ones do not hold it up
+  // Two that start at the same instant count twice.
+  all.Start(done);
+  all.Start(done);
+  all.End(done);
+  REQUIRE(all.ShouldWait(done, done));
+  REQUIRE(all.ShouldWait(done, done + 9, 10));  // a shorter limit
+  REQUIRE(!all.ShouldWait(done, done + 10, 10));
+  REQUIRE(!all.ShouldWait(done, done, 0));
+  all.End(done);
+  REQUIRE(!all.ShouldWait(done, done));
+}
+
+TEST_CASE("How long a synced file waits for others depends on its size",
+          "[cte][policy_cache][big_sync]") {
+  using clio::cte::core::kBigSyncBytes;
+  using clio::cte::core::kBigSyncMaxWaitNs;
+  using clio::cte::core::kMediumSyncBytes;
+  using clio::cte::core::SyncWaitLimitNs;
+  REQUIRE(SyncWaitLimitNs(0, 1000) == 0);
+  REQUIRE(SyncWaitLimitNs(kMediumSyncBytes - 1, 1000) == 0);
+  REQUIRE(SyncWaitLimitNs(kMediumSyncBytes, 1000) == 2000);
+  REQUIRE(SyncWaitLimitNs(kBigSyncBytes - 1, 1000) == 2000);
+  REQUIRE(SyncWaitLimitNs(kBigSyncBytes - 1, kBigSyncMaxWaitNs) ==
+          kBigSyncMaxWaitNs);
+  REQUIRE(SyncWaitLimitNs(kBigSyncBytes, 1) == kBigSyncMaxWaitNs);
 }
 
 TEST_CASE("Write-back: a flush that fails is reported and done again",

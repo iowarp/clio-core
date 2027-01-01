@@ -2526,5 +2526,37 @@ if(CLIO_CTE_ENABLE_SHM_WTC)
       LABELS "unit;shm_wtc;cte"
       ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1"
   )
+
+  # A client that connects before the daemon has composed the cache (#1828).
+  add_executable(test_early_client test_early_client.cc)
+  target_include_directories(test_early_client PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test
+  )
+  target_compile_definitions(test_early_client PRIVATE
+      CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
+  target_link_libraries(test_early_client
+      clio_cte_core_client
+      # Config helpers of the client live in the runtime library; keep it
+      # after the client on the link line.
+      clio_cte_core_runtime
+      clio::run::admin_client
+      clio::run::bdev_client
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT}
+  )
+  add_dependencies(test_early_client
+      clio_run
+      clio_cte_core_shm_cache_writethru_runtime
+      clio_bdev_runtime
+      clio_admin_runtime)
+  add_test(NAME cte_early_client
+      COMMAND test_early_client
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  set_tests_properties(cte_early_client PROPERTIES
+      RESOURCE_LOCK "clio_runtime"
+      TIMEOUT 180
+      LABELS "unit;shm_wtc;cte"
+      ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1;CLIO_WITH_RUNTIME=0;CLIO_IPC_MODE=SHM"
+  )
 endif()
 

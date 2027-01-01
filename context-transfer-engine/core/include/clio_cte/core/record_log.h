@@ -101,7 +101,7 @@ class RecordLog {
       const std::function<void(clio::run::u32, const std::string &)> &fn);
 
   /**
-   * Append one record with a single write(2). No-op when not open.
+   * Append one record. No-op when not open.
    * @param type record type (low 8 bits are stored)
    * @param payload encoded record body
    * @return false when the write failed (errno says why: ENOSPC on a full
@@ -111,12 +111,13 @@ class RecordLog {
 
   /**
    * fsync the log so every appended record survives power loss (Append
-   * alone survives only a process crash).
-   * @return true on success, or when the log is not open
+   * alone survives only a process crash). Records can be appended meanwhile.
+   * @return true on success, or when the log is not open; false from a
+   *         failure on, until Rewrite succeeds
    */
   bool Sync();
 
-  /** @return true when records were appended since the last Sync/Rewrite. */
+  /** @return true when the log holds records no finished Sync/Rewrite covers. */
   bool Unsynced();
 
   /**
@@ -147,12 +148,29 @@ class RecordLog {
    */
   clio::run::u32 FileVersion();
 
+  /** Zeros written ahead of the records at a time (Linux only). */
+  static constexpr size_t kReserveBytes = 1u << 20;
+
+  /**
+   * Write zeros ahead if the next record would make the file longer (mu_
+   * held): a file that keeps its length is synced without the file system's
+   * own metadata. Replay takes them for the end. Best effort.
+   * @param bytes length of the record about to be written
+   */
+  void Reserve(size_t bytes);
+
   std::string path_;
   bool newer_ = false;  ///< the last Open refused a newer build's log
+  /** Held by a whole Sync and by every change of fd_; taken before mu_. */
+  std::mutex sync_mu_;
   int fd_ = -1;
   std::mutex mu_;
   clio::run::u64 since_compact_ = 0;
-  bool unsynced_ = false;  ///< appended since the last fsync
+  clio::run::u64 end_ = 0;       ///< where the next record goes
+  clio::run::u64 reserved_ = 0;  ///< file length: zeros from end_ on
+  bool unsynced_ = false;  ///< records the last fsync did not cover
+  bool syncing_ = false;   ///< an fsync is under way
+  bool sync_failed_ = false;  ///< an fsync failed: Sync fails until Rewrite
 };
 
 }  // namespace clio::cte::core

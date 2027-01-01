@@ -69,6 +69,7 @@
 #include "clio_cte/core/commit_log.h"
 #include "clio_cte/core/core_client.h"
 #include "clio_cte/core/known_failures.h"
+#include "clio_cte/core/transaction_log.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
 #include "runtime_server.h"
@@ -1104,13 +1105,24 @@ int RunPhase(const std::string &phase, const fs::path &work) {
   return rc;
 }
 
-/** @return the size of every WAL file of the core */
+/**
+ * @param path a WAL file of the core
+ * @return where its records end: a killed daemon's file goes on with zeros
+ *         written ahead of them
+ */
+std::uintmax_t WalEnd(const fs::path &path) {
+  clio::cte::core::TransactionLog log;
+  log.Configure(path.string(), 0);
+  return log.LoadChecked().valid_end;
+}
+
+/** @return where the records of every WAL file of the core end */
 std::map<fs::path, std::uintmax_t> WalSizes(const fs::path &work) {
   std::map<fs::path, std::uintmax_t> out;
   for (const auto &e : fs::directory_iterator(work)) {
     const std::string name = e.path().filename().string();
     if (name.rfind("wal.blob.", 0) == 0 || name.rfind("wal.tag.", 0) == 0) {
-      out[e.path()] = fs::file_size(e.path());
+      out[e.path()] = WalEnd(e.path());
     }
   }
   return out;
@@ -1769,7 +1781,7 @@ int RunShardCount(const std::vector<const char *> &hooks) {
   {
     const fs::path s0 = work / "wal.blob.0", s1 = work / "wal.blob.1";
     const fs::path tmp = work / "wal.blob.swap";
-    if (fs::file_size(s1) <= 64 && fs::file_size(s0) > 64) {
+    if (WalEnd(s1) <= 64 && WalEnd(s0) > 64) {
       fs::rename(s0, tmp);
       fs::rename(s1, s0);
       fs::rename(tmp, s1);
@@ -1778,7 +1790,7 @@ int RunShardCount(const std::vector<const char *> &hooks) {
   int later = 0;
   for (int i = 1; i < 8; ++i) {
     const fs::path p = work / ("wal.blob." + std::to_string(i));
-    if (fs::exists(p) && fs::file_size(p) > 64) ++later;
+    if (fs::exists(p) && WalEnd(p) > 64) ++later;
   }
   INFO("blob shards past 0 holding records: " << later);
   REQUIRE(later > 0);

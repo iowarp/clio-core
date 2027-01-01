@@ -247,6 +247,14 @@ any batch while the cache is draining, is sent to the owners instead.</p>
 or touching writes merge. A per-tag index of dirty copies lets a sync of one
 tag find its blobs without scanning every copy. A flush writes only the dirty
 ranges, never whole blobs.</p>
+<h3>Blobs with holes</h3>
+<p>Programs that write interleaved parts of one file fill its blobs out of
+order. Flushing such a blob makes the persistent core write zeros into the
+gaps, and the data that belongs there over them a moment later. The periodic
+and continuous flushes therefore leave a blob with a gap for up to 30 seconds
+after its last write, as long as such blobs hold no more than a quarter of the
+volatile core. An fsync, a stop, a full cache and a cache being removed flush
+every dirty byte.</p>
 <h3>Triggers</h3>
 <ul>
   <li><strong>Periodic</strong>: every <code>flush_period_ms</code>, a

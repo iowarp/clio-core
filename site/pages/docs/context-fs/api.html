@@ -55,6 +55,7 @@ clio_cte_fuse <mountpoint> [FUSE options]
 <ul>
   <li><code>CLIO_FUSE_MAX_THREADS</code> (default <code>64</code>): FUSE worker threads, passed as <code>-o max_threads</code>. <code>0</code> leaves the libfuse default. Linux only, libfuse 3.12 or newer.</li>
   <li><code>CLIO_FUSE_PERMISSIONS</code> (default on): <code>0</code> stops adding <code>-o default_permissions</code>.</li>
+  <li><code>CLIO_FUSE_GUARD</code> (default on): a small process named <code>clio_fuse_guard</code> runs beside the mount. If the mount is killed and cannot finish exiting, the guard ends its connection, so programs using the mount get an error instead of hanging. <code>0</code> turns it off. Linux only.</li>
   <li><code>CLIO_CTE_FUSE_MOUNTPOINT</code>: the mountpoint in Apptainer <code>/dev/fd/N</code> mode (above).</li>
 </ul>
 <h3>Diagnostics</h3>

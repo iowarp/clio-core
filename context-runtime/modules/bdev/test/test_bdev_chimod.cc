@@ -2712,7 +2712,9 @@ TEST_CASE("bdev_alloc_log_compaction", "[bdev][alloc_log][compact]") {
 
     // On disk: kNumAlloc allocs + (kNumAlloc - kNumLive) frees.
     clio::run::u64 expected_recs = kNumAlloc + (kNumAlloc - kNumLive);
-    REQUIRE(log.file_size() == expected_recs * rec_size);
+    // Plus one empty slot per 12 records: none crosses a disk sector.
+    REQUIRE(log.file_size() >= expected_recs * rec_size);
+    REQUIRE(log.file_size() <= (expected_recs + expected_recs / 12) * rec_size);
     REQUIRE(log.live_block_count() == static_cast<clio::run::u64>(kNumLive));
 
     // Compact: file should shrink to ~kNumLive alloc records.
@@ -2897,6 +2899,72 @@ TEST_CASE("bdev_alloc_log_bad_tail", "[bdev][alloc_log][tail]") {
     REQUIRE(log.live(0).size() == 4);
   }
   ctp::SystemInfo::RemoveFile(path);
+}
+
+TEST_CASE("bdev_alloc_log_power_loss_tail", "[bdev][alloc_log][tail]") {
+  // Records go over zeros written ahead, and a power loss can keep some
+  // sectors of the last writes and not others. Whatever it keeps, replay sees
+  // whole records only: never a block of size 0, or a free of offset 0.
+  BdevChimodFixture fixture;
+  const std::string path = fixture.getTestFile() + ".alog";
+  const std::string crashed = path + ".crashed";
+  ctp::SystemInfo::RemoveFile(path);
+  const clio::run::u64 block = 4096;
+  const clio::run::u64 count = 200;
+  std::string bytes;
+  {
+    AllocatorLog log;
+    REQUIRE(log.Open(path, /*recover=*/false));
+    for (clio::run::u64 i = 0; i < count; ++i) {
+      log.LogAlloc(0, i * block, block, 0);
+      if (i % 3 == 0) log.Append();  // records of one write and of several
+    }
+    for (clio::run::u64 i = 1; i < count; i += 2) {
+      log.LogFree(0, i * block, block, 0);
+      log.Append();
+    }
+    REQUIRE(log.SyncAppended());
+    // What a killed process leaves: the file as it is, zeros included.
+    std::ifstream in(path, std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(in),
+                 std::istreambuf_iterator<char>());
+    REQUIRE(bytes.size() >= log.file_size());
+    REQUIRE(bytes.size() % sizeof(AllocLogRecord) == 0);
+    bytes.resize(log.file_size() + 4096, '\0');
+  }
+  const size_t sectors = bytes.size() / 512;
+  auto check = [&](const std::string &image, bool whole) {
+    std::ofstream(crashed, std::ios::binary | std::ios::trunc) << image;
+    AllocatorLog log;
+    REQUIRE(log.Open(crashed, /*recover=*/true));
+    for (const auto &b : log.live(0)) {
+      REQUIRE(b.size == block);
+      REQUIRE(b.offset % block == 0);
+    }
+    // Block 0 is never freed; its record is in the first sector.
+    REQUIRE(!log.live(0).empty());
+    REQUIRE(log.live(0).front().offset == 0);
+    if (whole) REQUIRE(log.live(0).size() == count / 2);
+    // It goes on behind what survived.
+    const size_t before = log.live(0).size();
+    log.LogAlloc(0, count * block, block, 0);
+    REQUIRE(log.SyncAppended());
+    log.Close();
+    AllocatorLog again;
+    REQUIRE(again.Open(crashed, /*recover=*/true));
+    REQUIRE(again.live(0).size() == before + 1);
+  };
+  check(bytes, true);
+  for (size_t k = 1; k < sectors; ++k) {
+    std::string cut = bytes;  // nothing from sector k on
+    std::fill(cut.begin() + k * 512, cut.end(), '\0');
+    check(cut, false);
+    std::string hole = bytes;  // only sector k is missing
+    std::fill(hole.begin() + k * 512, hole.begin() + (k + 1) * 512, '\0');
+    check(hole, false);
+  }
+  ctp::SystemInfo::RemoveFile(path);
+  ctp::SystemInfo::RemoveFile(crashed);
 }
 
 TEST_CASE("bdev_alloc_log_refuses_newer", "[bdev][alloc_log][version]") {
