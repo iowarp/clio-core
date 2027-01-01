@@ -47,6 +47,10 @@
 #include <cstdlib>
 #include <chrono>
 #include <fstream>
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
 
 namespace clio::cte::cache_base {
 
@@ -67,6 +71,8 @@ constexpr int kOwnerRetries = 10;
 constexpr double kOwnerRetryUs = 1000000.0;
 /** Poll period while another task drops clean copies after a rejoin (us). */
 constexpr double kRejoinPollUs = 500.0;
+/** Until a copy that a cache drop could not write back is tried again. */
+constexpr clio::run::u64 kDropRetryNs = 1000000000ull;
 /** How long "volatile is full" is trusted before a put probes it again
  *  (ns): every path that frees space clears it at once, this bounds the
  *  cost of one that does not. */
@@ -90,6 +96,28 @@ constexpr clio::run::u64 kLandBatchBytes = 8ull << 20;
  *  on the blob's owner (write-back): the owner writes it through. */
 constexpr const char *kLandBlob = core::kCacheLandBlob;
 constexpr clio::run::u64 kFlushInflightBytes = 256ull << 20;
+/** How long blobs written meanwhile may join a running flush (ns): callers
+ *  that wait for a flush wait for all of it. */
+constexpr clio::run::u64 kFlushJoinNs = 2000ull * 1000 * 1000;
+/** Least time between two looks for blobs to join a flush (ns). */
+constexpr clio::run::u64 kFlushJoinPollNs = 2ull * 1000 * 1000;
+/** A blob written less than this ago does not join: it may be growing (ns). */
+constexpr clio::run::u64 kFlushJoinAgeNs = 10ull * 1000 * 1000;
+/** Least dirty bytes for a blob to join a running flush. Small blobs are often
+ *  written over and over (directories, inodes): once per flush is enough. */
+constexpr clio::run::u64 kFlushJoinMinBytes = 64ull * 1024;
+/** @return how long a background flush may leave a blob with a hole since its
+ *  last write (ns): 30 s, or CLIO_CACHE_HOLE_WAIT_S seconds (0: not at all). */
+static clio::run::u64 HoleWaitNs() {
+  static const clio::run::u64 ns = [] {
+    const char *e = std::getenv("CLIO_CACHE_HOLE_WAIT_S");
+    const long s = e != nullptr ? std::atol(e) : 30;
+    return static_cast<clio::run::u64>(std::max(0L, s)) * 1000000000ull;
+  }();
+  return ns;
+}
+/** The blobs left may hold this share of the volatile core (1 / n). */
+constexpr clio::run::u64 kHoleShare = 4;
 /** Least time between two fill-level queries of the volatile core (ns). */
 constexpr clio::run::u64 kFillCheckNs = 10ull * 1000 * 1000;
 /** Wait between checks for a shared round to complete (us). */
@@ -101,6 +129,8 @@ constexpr size_t kMaxMissCounts = 1u << 20;
 constexpr clio::run::u32 kTooBigToFill = ~0u;
 /** Wait between checks for buffered puts to finish during a drain (us). */
 constexpr double kDrainPollUs = 10.0;
+/** Poll interval while big files wait for each other (us). */
+constexpr double kTogetherPollUs = 500.0;
 /** Flush rounds a write-back Destroy runs before it gives up on dirty data. */
 constexpr clio::run::u32 kUnplugFlushRounds = 8;
 
@@ -156,7 +186,7 @@ void CacheBase::InitCache(const PolicyCacheParams &params,
                           const clio::run::PoolId &self_pool) {
   params_ = params;
   SetTargets(params.volatile_pool_, params.persistent_pool_);
-  seen_held_dead_.store(CLIO_IPC->CacheDropSeq());
+  dropped_seq_.store(CLIO_IPC->CacheDropSeq());
   vol_client_.Init(params.volatile_pool_);
   pers_client_.Init(CorePoolId());
   self_client_.Init(self_pool);
@@ -165,7 +195,7 @@ void CacheBase::InitCache(const PolicyCacheParams &params,
   if (IsWriteBack() && HasPersistent()) {
     if (params.flush_period_ms_ > 0) {
       clio::cte::core::Client self(self_pool);
-      self.AsyncFlushData(clio::run::PoolQuery::Local(), 0,
+      self.AsyncFlushData(clio::run::PoolQuery::Local(), kBackgroundFlush,
                           params.flush_period_ms_ * 1000.0);
     }
     RegisterStopFlush(self_pool);
@@ -314,17 +344,32 @@ clio::run::TaskResume CacheBase::UnplugFlush(bool no_flush, clio::run::u32 *rc,
 }
 
 clio::run::TaskResume CacheBase::FlushEverythingShared(clio::run::u32 *rc,
-                                                       FlushStats *stats) {
+                                                       FlushStats *stats,
+                                                       bool background) {
   CLIO_TASK_BODY_BEGIN
   {
-    const std::string id = "flushall";
+    // Rounds of their own: a caller that needs everything flushed must not
+    // share one that leaves blobs out.
+    const std::string id = background ? "flushbackground" : "flushall";
     bool leader = false;
     *rc = 0;
     CLIO_CO_AWAIT(JoinRound(id, &leader, rc, nullptr, stats));
     if (leader) {
       const clio::run::u64 gen = dirty_gen_.load(std::memory_order_relaxed);
-      CLIO_CO_AWAIT(FlushAll(TagId::GetNull(), true, rc, stats));
-      if (*rc == 0) flushed_gen_.store(gen, std::memory_order_relaxed);
+      clio::run::u64 may_leave = 0;
+      if (background && HoleWaitNs() != 0) {
+        auto cap = vol_client_.AsyncGetCapacity(clio::run::PoolQuery::Local());
+        CLIO_CO_AWAIT(cap);
+        if (cap->GetReturnCode() == 0) {
+          may_leave = cap->total_capacity_ / kHoleShare;
+        }
+      }
+      bool left = false;
+      CLIO_CO_AWAIT(
+          FlushAll(TagId::GetNull(), true, rc, stats, may_leave, &left));
+      if (*rc == 0 && !left) {
+        flushed_gen_.store(gen, std::memory_order_relaxed);
+      }
       LeaveRound(id, *rc, nullptr, stats);
     }
   }
@@ -620,7 +665,8 @@ clio::run::TaskResume CacheBase::CheckFill() {
     // written meanwhile counts toward the next one, started by the first
     // write after this one ends (FlushData clears the pending mark).
     dirty_since_flush_.store(0, std::memory_order_relaxed);
-    self_client_.AsyncFlushData(clio::run::PoolQuery::Local(), 0);
+    self_client_.AsyncFlushData(clio::run::PoolQuery::Local(),
+                                kBackgroundFlush);
   }
   if (IsWriteBack() && HasPersistent() && params_.flush_fill_pct_ != 0 &&
       !fill_flush_pending_.load(std::memory_order_relaxed) &&
@@ -724,6 +770,12 @@ bool CacheBase::TagDirty(const TagId &tag) {
   return dirty_tags_.count(TagKey(tag.major_, tag.minor_)) != 0;
 }
 
+clio::run::u64 CacheBase::TagDirtyBytes(const TagId &tag) {
+  clio::run::u64 bytes = 0;
+  for (const auto &key : DirtyKeysOf(&tag)) bytes += key.second;
+  return bytes;
+}
+
 std::vector<std::pair<std::string, clio::run::u64>> CacheBase::DirtyKeysOf(
     const TagId *tag) {
   std::vector<std::pair<std::string, clio::run::u64>> keys;
@@ -748,6 +800,34 @@ std::vector<std::pair<std::string, clio::run::u64>> CacheBase::DirtyKeysOf(
   }
   std::sort(keys.begin(), keys.end());  // the global lock order
   return keys;
+}
+
+std::set<std::string> CacheBase::BlobsToLeave(clio::run::u64 max_bytes) {
+  std::set<std::string> leave;
+  if (max_bytes == 0) return leave;
+  const clio::run::u64 now = NowNs();
+  std::vector<std::tuple<clio::run::u64, std::string, clio::run::u64>> holed;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    for (const auto &t : dirty_tags_) {
+      for (const std::string &key : t.second) {
+        auto e = entries_.find(key);
+        if (e == entries_.end() || !e->second.HasHole() ||
+            e->second.written_ns_ + HoleWaitNs() <= now) {
+          continue;
+        }
+        holed.emplace_back(e->second.written_ns_, key,
+                           e->second.DirtyBytes());
+      }
+    }
+  }
+  std::sort(holed.rbegin(), holed.rend());  // the last written first
+  for (const auto &[written, key, bytes] : holed) {
+    if (bytes > max_bytes) break;
+    max_bytes -= bytes;
+    leave.insert(key);
+  }
+  return leave;
 }
 
 std::vector<std::string> CacheBase::KeysOf(const TagId *tag) {
@@ -820,7 +900,7 @@ clio::run::TaskResume CacheBase::Flush(std::string key, clio::run::u32 *rc) {
                                           len, 0, ctp::ipc::ShmPtr<>(buf.shm_),
                                           clio::run::PoolQuery::Local());
       CLIO_CO_AWAIT(get);
-      *rc = get->GetReturnCode();
+      *rc = TestFailFlush() ? 5 : get->GetReturnCode();
       if (*rc == 0 && owner != container_id_) {
         auto landed = SendLand(e.tag_, e.name_, x, buf, owner);
         CLIO_CO_AWAIT(landed);
@@ -879,65 +959,91 @@ clio::run::TaskResume CacheBase::Drop(std::string key, bool flush,
 
 clio::run::TaskResume CacheBase::DropCleanIfHeldDead() {
   CLIO_TASK_BODY_BEGIN
-  {
-    const clio::run::u64 hd = CLIO_IPC->CacheDropSeq();
-    clio::run::u64 seen = seen_held_dead_.load(std::memory_order_acquire);
-    if (hd == seen) {
-      while (rejoin_dropping_.load(std::memory_order_acquire)) {
-        CLIO_CO_AWAIT(clio::run::yield(kRejoinPollUs));
-      }
-      CLIO_CO_RETURN;
+  for (;;) {
+    const bool current = CLIO_IPC->CacheDropSeq() ==
+                         dropped_seq_.load(std::memory_order_acquire);
+    if (current && !DropRetryDue()) CLIO_CO_RETURN;
+    if (rejoin_dropping_.exchange(true, std::memory_order_acq_rel)) {
+      // A pass only for what failed before need not hold this one up.
+      if (current) CLIO_CO_RETURN;
+      CLIO_CO_AWAIT(clio::run::yield(kRejoinPollUs));
+      continue;
     }
-    if (!seen_held_dead_.compare_exchange_strong(seen, hd)) CLIO_CO_RETURN;
-    rejoin_dropping_.store(true, std::memory_order_release);
+    // Read before the pass: what comes later needs another one.
+    const clio::run::u64 seq = CLIO_IPC->CacheDropSeq();
+    if (seq != dropped_seq_.load(std::memory_order_acquire)) {
+      CLIO_CO_AWAIT(DropOutdated(/*all=*/true));
+      dropped_seq_.store(seq, std::memory_order_release);
+    } else if (DropRetryDue()) {
+      CLIO_CO_AWAIT(DropOutdated(/*all=*/false));
+    }
+    rejoin_dropping_.store(false, std::memory_order_release);
+  }
+  CLIO_TASK_BODY_END
+}
+
+bool CacheBase::DropRetryDue() const {
+  const clio::run::u64 at = drop_retry_ns_.load(std::memory_order_acquire);
+  return at != 0 && NowNs() >= at;
+}
+
+std::vector<std::string> CacheBase::OutdatedKeys(bool all) {
+  std::vector<std::string> keys;
+  std::lock_guard<std::mutex> g(mu_);
+  if (!all) {
+    keys.swap(drop_failed_);
+    return keys;
+  }
+  drop_failed_.clear();  // all of them are looked at again
+  keys.reserve(entries_.size());
+  for (const auto &e : entries_) keys.push_back(e.first);
+  return keys;
+}
+
+clio::run::TaskResume CacheBase::DropOutdated(bool all) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    drop_retry_ns_.store(0, std::memory_order_release);
+    std::vector<std::string> keys = OutdatedKeys(all);
     // This node's own blobs written before it was cut off and not flushed
     // yet: a stand-in may have changed them since. Persistent knows, and takes
     // only what is newer (Context::written_at_ns_); then the copies here go
     // like the clean ones (#1592).
     std::vector<FlushKey> mine;
-    for (auto &d : DirtyKeysOf(nullptr)) {
-      FlushKey k{std::move(d.first)};
-      k.owner_ = KeyOwner(k.key_);
-      if (k.owner_ == container_id_) mine.push_back(std::move(k));
+    for (const std::string &key : keys) {
+      FlushKey k{key};
+      k.owner_ = KeyOwner(key);
+      if (k.owner_ == container_id_ && !CopyClean(key)) {
+        mine.push_back(std::move(k));
+      }
     }
     CLIO_CO_AWAIT(FlushWindow(&mine));
-    for (const FlushKey &k : mine) {
-      if (k.rc_ == 0) continue;
-      HLOG(kError, "policy cache: could not flush {} after a peer held this "
-           "node dead (rc {}); it stays buffered", k.key_, k.rc_);
-    }
-    std::vector<std::pair<TagId, std::string>> clean;
-    {
-      std::lock_guard<std::mutex> g(mu_);
-      for (const auto &e : entries_) {
-        if (e.second.dirty_.empty()) {
-          clean.emplace_back(e.second.tag_, e.second.name_);
-        }
-      }
-    }
     size_t dropped = 0;
-    for (const auto &c : clean) {
-      const std::string key = Key(c.first, c.second);
+    std::vector<std::string> failed;
+    for (const std::string &key : keys) {
       CLIO_CO_AWAIT(Lock(key));
-      bool still_clean = false;
-      {
-        std::lock_guard<std::mutex> g(mu_);
-        auto it = entries_.find(key);
-        still_clean = it != entries_.end() && it->second.dirty_.empty();
-      }
-      if (still_clean) {
-        CLIO_CO_AWAIT(DropVolatile(c.first, c.second));
-        ++dropped;
+      // Written again since the flush above, or that failed: once more, now
+      // that nobody can write it in between (#1804). Dirty copies of other
+      // nodes' blobs stay; their owner decides about them.
+      clio::run::u32 rc = 0;
+      if (CopyClean(key) || KeyOwner(key) == container_id_) {
+        CLIO_CO_AWAIT(Drop(key, /*flush=*/true, &rc));
+        if (rc == 0) ++dropped;
       }
       Unlock(key);
+      if (rc == 0) continue;
+      HLOG(kError, "policy cache: could not flush {} after a peer held this "
+           "node dead (rc {}); it stays buffered, and is tried again",
+           key, rc);
+      failed.push_back(key);
     }
-    {
+    if (!failed.empty()) {
       std::lock_guard<std::mutex> g(mu_);
-      NoteSpaceFreed();
+      drop_failed_ = std::move(failed);
+      drop_retry_ns_.store(NowNs() + kDropRetryNs, std::memory_order_release);
     }
-    rejoin_dropping_.store(false, std::memory_order_release);
     HLOG(kWarning, "policy cache: a peer held this node dead; dropped {} "
-         "clean volatile copies (failover may have changed them elsewhere)",
+         "volatile copies (failover may have changed them elsewhere)",
          dropped);
   }
   CLIO_CO_RETURN;
@@ -1258,7 +1364,7 @@ clio::run::TaskResume CacheBase::FlushOpenKey(std::vector<FlushKey> *keys,
   CLIO_TASK_BODY_BEGIN
   {
     FlushKey &k = (*keys)[i];
-    CLIO_CO_AWAIT(Lock(k.key_));
+    if (!k.locked_) CLIO_CO_AWAIT(Lock(k.key_));
     const size_t first = queued->size();
     {
       // Read under the lock: a write since DirtyKeysOf may have added ranges.
@@ -1306,8 +1412,12 @@ void CacheBase::FlushRangeDone(std::vector<FlushKey> *keys, size_t i,
       std::lock_guard<std::mutex> g(mu_);
       auto it = entries_.find(k.key_);
       if (it != entries_.end()) {
-        it->second.dirty_.clear();
-        IndexDirty(k.key_, it->second);
+        Entry &e = it->second;
+        if (!e.dirty_.empty()) {
+          e.stored_end_ = std::max(e.stored_end_, e.dirty_.back().second);
+        }
+        e.dirty_.clear();
+        IndexDirty(k.key_, e);
       }
       NoteClean();
     }
@@ -1334,13 +1444,56 @@ clio::run::TaskResume CacheBase::TestHoldFlush() {
   CLIO_TASK_BODY_END
 }
 
+void CacheBase::FlushJoinNew(FlushPipe *p) {
+  const clio::run::u64 now = NowNs();
+  if (now >= p->join_until_ns_ || now - p->joined_ns_ < kFlushJoinPollNs) {
+    return;
+  }
+  p->joined_ns_ = now;
+  size_t room = FlushInflightOps() - p->getting_.size() - p->putting_.size();
+  // Blobs at home here only; the next flush takes what this node stands in for.
+  const clio::run::u32 n = core::PoolContainers(pool_id_);
+  std::lock_guard<std::mutex> g(mu_);
+  for (const auto &t : dirty_tags_) {
+    for (const std::string &key : t.second) {
+      if (room == 0) return;
+      if (busy_.count(key) != 0 || shared_.count(key) != 0 ||
+          want_x_.count(key) != 0) {
+        continue;  // in use, or already being flushed
+      }
+      auto it = entries_.find(key);
+      if (it == entries_.end() ||
+          it->second.DirtyBytes() < kFlushJoinMinBytes ||
+          (HoleWaitNs() != 0 && it->second.HasHole()) ||
+          it->second.written_ns_ + kFlushJoinAgeNs > now ||
+          (n > 1 && core::BlobHash(it->second.tag_, it->second.name_) % n !=
+                        container_id_)) {
+        continue;
+      }
+      busy_.insert(key);
+      FlushKey k{key};
+      k.owner_ = container_id_;
+      k.locked_ = true;
+      p->keys_->push_back(std::move(k));
+      --room;
+    }
+  }
+}
+
+bool CacheBase::FlushHasRoom(const FlushPipe &p) const {
+  const size_t own = p.getting_.size() + p.putting_.size();
+  if (own == 0) return true;  // always one: no flush waits for the others
+  return own < FlushInflightOps() && p.held_ < kFlushInflightBytes &&
+         flush_out_.load(std::memory_order_relaxed) < FlushInflightOps();
+}
+
 clio::run::TaskResume CacheBase::FlushFill(FlushPipe *p) {
   CLIO_TASK_BODY_BEGIN
   {
     auto *ipc = CLIO_IPC;
-    while (p->getting_.size() + p->putting_.size() < FlushInflightOps() &&
-           p->held_ < kFlushInflightBytes) {
+    while (FlushHasRoom(*p)) {
       if (p->queued_.empty()) {
+        if (p->next_key_ == p->keys_->size()) FlushJoinNew(p);
         if (p->next_key_ == p->keys_->size()) break;
         CLIO_CO_AWAIT(FlushOpenKey(p->keys_, p->next_key_++, &p->queued_));
         continue;
@@ -1362,6 +1515,7 @@ clio::run::TaskResume CacheBase::FlushFill(FlushPipe *p) {
                                          ctp::ipc::ShmPtr<>(op.buf_.shm_),
                                          clio::run::PoolQuery::Local());
       p->held_ += len;
+      flush_out_.fetch_add(1, std::memory_order_relaxed);
       p->getting_.push_back(std::move(op));
     }
   }
@@ -1372,6 +1526,7 @@ clio::run::TaskResume CacheBase::FlushFill(FlushPipe *p) {
 void CacheBase::FlushDropOp(FlushPipe *p, FlushOp *op, clio::run::u32 rc) {
   CLIO_IPC->FreeBuffer(op->buf_);
   p->held_ -= op->ext_.second - op->ext_.first;
+  flush_out_.fetch_sub(1, std::memory_order_relaxed);
   FlushRangeDone(p->keys_, op->key_, rc);
 }
 
@@ -1429,7 +1584,8 @@ clio::run::TaskResume CacheBase::FlushRetire(FlushPipe *p, bool wait) {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume CacheBase::FlushWindow(std::vector<FlushKey> *keys) {
+clio::run::TaskResume CacheBase::FlushWindow(std::vector<FlushKey> *keys,
+                                             bool join_new) {
   CLIO_TASK_BODY_BEGIN
   if (!keys->empty()) CLIO_CO_AWAIT(TestHoldFlush());
   {
@@ -1439,6 +1595,7 @@ clio::run::TaskResume CacheBase::FlushWindow(std::vector<FlushKey> *keys) {
     // time leaves the drive idle when the machine is busy.
     FlushPipe p;
     p.keys_ = keys;
+    if (join_new && !keys->empty()) p.join_until_ns_ = NowNs() + kFlushJoinNs;
     while (true) {
       const clio::run::u64 t0 = NowNs();
       CLIO_CO_AWAIT(FlushFill(&p));
@@ -1594,7 +1751,9 @@ void CacheBase::LandSend(LandBatch *b, clio::run::u32 owner) {
 
 clio::run::TaskResume CacheBase::FlushAll(TagId tag, bool all_tags,
                                           clio::run::u32 *rc,
-                                          FlushStats *stats) {
+                                          FlushStats *stats,
+                                          clio::run::u64 may_leave,
+                                          bool *left) {
   CLIO_TASK_BODY_BEGIN
   *rc = 0;
   if (IsWriteBack()) {
@@ -1605,18 +1764,33 @@ clio::run::TaskResume CacheBase::FlushAll(TagId tag, bool all_tags,
     // ones owned here (written to persistent here, no network). Owners lock
     // only blobs they own when a range lands, so no wait can go in a cycle.
     std::vector<FlushKey> away, here;
+    const std::set<std::string> leave = BlobsToLeave(may_leave);
+    clio::run::u64 left_blobs = 0, left_bytes = 0;
     for (auto &d : DirtyKeysOf(all_tags ? nullptr : &tag)) {
+      const clio::run::u64 bytes = d.second;
       FlushKey k{std::move(d.first)};
       k.owner_ = KeyOwner(k.key_);
       k.foreign_ = k.owner_ != container_id_;
+      if (!k.foreign_ && leave.count(k.key_) != 0) {
+        if (left != nullptr) *left = true;
+        ++left_blobs;
+        left_bytes += bytes;
+        continue;
+      }
       (k.foreign_ ? away : here).push_back(std::move(k));
     }
     const clio::run::u64 t0 = NowNs();
     CLIO_CO_AWAIT(FlushAway(&away));
-    CLIO_CO_AWAIT(FlushWindow(&here));
+    // With continuous flushing on, what is written meanwhile joins.
+    CLIO_CO_AWAIT(
+        FlushWindow(&here, all_tags && params_.flush_dirty_mb_ != 0));
     TallyFlush(away, stats);
     TallyFlush(here, stats);
     if (all_tags) TraceRound(away, here, t0);
+    if (left_blobs != 0 && FlushTraceOn()) {
+      HLOG(kInfo, "[FLUSH-TRACE] left blobs={} mb={}", left_blobs,
+           left_bytes >> 20);
+    }
     for (const std::vector<FlushKey> *ks : {&away, &here}) {
       for (const FlushKey &k : *ks) {
         if (k.rc_ != 0 && *rc == 0) *rc = k.rc_;
@@ -2457,6 +2631,30 @@ clio::run::TaskResume CacheBase::FillAfterMiss(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume CacheBase::LoadAhead(TagId tag, std::string name,
+                                           std::string key) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    if (params_.Fill() == FillMode::kNone || Cached(key)) CLIO_CO_RETURN;
+    CLIO_CO_AWAIT(LockShared(key));
+    if (!Cached(key) && ClaimFill(key)) {
+      auto sz = pers_client_.AsyncGetBlobSize(tag, name,
+                                              clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(sz);
+      const bool full = EvictCleanOnly() && KnownFull(sz->size_) &&
+                        no_clean_.load(std::memory_order_relaxed);
+      if (sz->GetReturnCode() == 0 && sz->size_ > 0 && !full) {
+        clio::run::u32 rc = 0;  // a failed load only costs its reader time
+        CLIO_CO_AWAIT(FillFromPersistent(tag, name, sz->size_, &rc));
+      }
+      ReleaseFill(key);
+    }
+    UnlockShared(key);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::GetBlobShared(
     clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
     std::string key, bool *served) {
@@ -2544,6 +2742,11 @@ clio::run::TaskResume CacheBase::GetBlob(
     }
     CLIO_CO_AWAIT(DropCleanIfHeldDead());
     const std::string key = Key(task->tag_id_, name);
+    if ((task->flags_ & core::kCtePrefetchHint) != 0 && task->size_ <= 1) {
+      CLIO_CO_AWAIT(LoadAhead(task->tag_id_, name, key));
+      task->SetReturnCode(0);
+      CLIO_CO_RETURN;
+    }
     bool served = false;
     CLIO_CO_AWAIT(GetBlobShared(task, name, key, &served));
     if (!served) CLIO_CO_AWAIT(GetBlobLocked(task, name, key));
@@ -2706,6 +2909,18 @@ clio::run::TaskResume CacheBase::TruncateBlob(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume CacheBase::AwaitBigSyncs(clio::run::u64 limit_ns) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    const clio::run::u64 done_ns = core::BigSyncs::NowNs();
+    while (big_syncs_.ShouldWait(done_ns, core::BigSyncs::NowNs(), limit_ns)) {
+      CLIO_CO_AWAIT(clio::run::yield(kTogetherPollUs));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::SyncTag(
     clio::run::shared_ptr<core::SyncTagTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -2743,6 +2958,10 @@ clio::run::TaskResume CacheBase::SyncTag(
       task->SetReturnCode(rc);
       CLIO_CO_RETURN;
     }
+    const clio::run::u64 bytes = TagDirtyBytes(task->tag_id_);
+    const clio::run::u64 start_ns = core::BigSyncs::NowNs();
+    core::BigSync big_sync(bytes >= core::kMediumSyncBytes ? &big_syncs_
+                                                           : nullptr);
     const unsigned long long t0 = ev::Now();
     CLIO_CO_AWAIT(FlushTagShared(task->tag_id_, &rc));
     const unsigned long long t1 = ev::Now();
@@ -2754,6 +2973,12 @@ clio::run::TaskResume CacheBase::SyncTag(
         core::PoolContainers(pool_id_) > 1) {
       CLIO_CO_AWAIT(TagCopiesEverywhere(task->tag_id_, kCopiesFlush, &rc));
       ev::Span(ev::kWbSyncAll, t1, ev::Now());
+    }
+    // The commit below flushes the drives: big files synced together share it.
+    big_sync.Done();
+    if (rc == 0) {
+      CLIO_CO_AWAIT(AwaitBigSyncs(core::SyncWaitLimitNs(
+          bytes, core::BigSyncs::NowNs() - start_ns)));
     }
     if (rc != 0) {
       // Any put no-space code: a tier with no room or a device that refused
@@ -2789,7 +3014,8 @@ clio::run::TaskResume CacheBase::FlushData(
     // The periodic flush, a fill-level flush and a stop flush share rounds.
     clio::run::u32 rc = 0;
     FlushStats stats;
-    CLIO_CO_AWAIT(FlushEverythingShared(&rc, &stats));
+    CLIO_CO_AWAIT(FlushEverythingShared(
+        &rc, &stats, task->target_persistence_level_ == kBackgroundFlush));
     fill_flush_pending_.store(false, std::memory_order_relaxed);
     CLIO_CO_AWAIT(DropOrphans());
     task->blobs_flushed_ = stats.blobs_;

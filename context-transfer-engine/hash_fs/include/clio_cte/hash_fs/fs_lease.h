@@ -108,6 +108,11 @@ enum RevokeKind : clio::run::u32 {
   /** Another client changed the data of file id_: drop its cached pages. The
    *  lease stays. */
   kRevokePagesOf = 5,
+  /** File id_'s size, times or mode changed, but it still has no extended
+   *  attributes: that answer stays under the lease, everything else about the
+   *  file is dropped. Later changes of the same kind revoke nothing more, so
+   *  a file that keeps growing costs its writers one revoke, not one each. */
+  kRevokeStat = 6,
 };
 /** LeaseRevoke::id_ of a kRevokeAll that also drops all file pages. */
 constexpr clio::run::u64 kRevokePages = 1;

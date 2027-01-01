@@ -34,4 +34,16 @@ if(TARGET clio_cte_fuse AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         TIMEOUT 300
         LABELS "adapter;fuse;msan_skip")
   endforeach()
+
+  # The process that frees a killed mount's users (#1621).
+  add_executable(test_fuse_guard test_fuse_guard.cc)
+  target_include_directories(test_fuse_guard PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-transfer-engine/adapter/libfuse
+      ${CMAKE_SOURCE_DIR}/context-runtime/test)
+  target_link_libraries(test_fuse_guard ctp::cxx ${CMAKE_THREAD_LIBS_INIT})
+  add_test(NAME cte_fuse_guard COMMAND test_fuse_guard)
+  set_tests_properties(cte_fuse_guard PROPERTIES
+      TIMEOUT 60
+      ENVIRONMENT "CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR}"
+      LABELS "adapter;fuse;unit")
 endif()

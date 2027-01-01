@@ -43,6 +43,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -105,13 +106,15 @@ void FileClose(int fd) {
 
 /**
  * Write once. @param fd descriptor @param p bytes @param n byte count
+ * @param off where in the file
  * @return bytes written, or -1
  */
-long long FileWrite(int fd, const char *p, size_t n) {
+long long FileWriteAt(int fd, const char *p, size_t n, clio::run::u64 off) {
 #ifdef _WIN32
+  if (::_lseeki64(fd, static_cast<long long>(off), SEEK_SET) < 0) return -1;
   return ::_write(fd, p, static_cast<unsigned>(n));
 #else
-  return ::write(fd, p, n);
+  return ::pwrite(fd, p, n, static_cast<off_t>(off));
 #endif
 }
 
@@ -145,10 +148,23 @@ int FileTruncate(int fd, size_t size) {
 #endif
 }
 
-/** Flush to media. @param fd descriptor @return 0 or -1 */
+/** @param fd descriptor @return the file's length, 0 on failure */
+clio::run::u64 FileLength(int fd) {
+#ifdef _WIN32
+  const long long n = ::_filelengthi64(fd);
+#else
+  struct stat st;
+  const long long n = ::fstat(fd, &st) == 0 ? st.st_size : 0;
+#endif
+  return n > 0 ? static_cast<clio::run::u64>(n) : 0;
+}
+
+/** Flush to media, the length included. @param fd descriptor @return 0 or -1 */
 int FileSync(int fd) {
 #ifdef _WIN32
   return ::_commit(fd);
+#elif defined(__linux__)
+  return ::fdatasync(fd);
 #else
   return ::fsync(fd);
 #endif
@@ -177,15 +193,16 @@ void SyncParentDir(const std::string &path) {
 #endif
 }
 
-/** write(2) the whole buffer, retrying short writes and EINTR. */
-bool WriteAll(int fd, const char *p, size_t n) {
+/** Write the whole buffer at `off`, retrying short writes and EINTR. */
+bool WriteAll(int fd, const char *p, size_t n, clio::run::u64 off) {
   while (n > 0) {
-    long long w = FileWrite(fd, p, n);
+    long long w = FileWriteAt(fd, p, n, off);
     if (w < 0) {
       if (errno == EINTR) continue;
       return false;
     }
     p += w;
+    off += static_cast<clio::run::u64>(w);
     n -= static_cast<size_t>(w);
   }
   return true;
@@ -207,7 +224,20 @@ std::string Slurp(int fd) {
 }  // namespace
 
 RecordLog::~RecordLog() {
-  if (fd_ >= 0) FileClose(fd_);
+  if (fd_ < 0) return;
+  if (reserved_ > end_) (void)FileTruncate(fd_, end_);  // the zeros
+  FileClose(fd_);
+}
+
+void RecordLog::Reserve(size_t bytes) {
+#ifdef __linux__
+  if (end_ + bytes <= reserved_) return;
+  const std::string zeros(bytes + kReserveBytes, '\0');
+  const long long n = FileWriteAt(fd_, zeros.data(), zeros.size(), end_);
+  if (n > 0) reserved_ = end_ + static_cast<clio::run::u64>(n);
+#else
+  (void)bytes;
+#endif
 }
 
 clio::run::u32 RecordLog::FileVersion() {
@@ -228,6 +258,7 @@ clio::run::u32 RecordLog::FileVersion() {
 }
 
 bool RecordLog::Open(const std::string &path, bool discard) {
+  std::lock_guard<std::mutex> sg(sync_mu_);
   std::lock_guard<std::mutex> g(mu_);
   newer_ = false;
   path_ = path;
@@ -235,9 +266,13 @@ bool RecordLog::Open(const std::string &path, bool discard) {
   std::filesystem::path parent = std::filesystem::path(path).parent_path();
   if (!parent.empty()) std::filesystem::create_directories(parent, ec);
   const bool is_new = !std::filesystem::exists(path, ec);
-  fd_ = FileOpen(path, O_RDWR | O_CREAT | O_APPEND);
+  fd_ = FileOpen(path, O_RDWR | O_CREAT);
   if (is_new && fd_ >= 0) SyncParentDir(path);  // the name, for a power loss
   since_compact_ = 0;
+  end_ = reserved_ = fd_ >= 0 ? FileLength(fd_) : 0;
+  // What a killed run left may be in the page cache only.
+  unsynced_ = end_ > 0;
+  sync_failed_ = false;
   const clio::run::u32 version = fd_ >= 0 && !discard ? FileVersion() : 1;
   if (version > kFormatVersion) {
     HLOG(kError, "record log: {} was written by a newer build (version {}, "
@@ -287,12 +322,15 @@ size_t RecordLog::Replay(
     off += kRecHeader + len + kRecTrailer;
     ++n;
   }
+  end_ = off;
   if (off < all.size()) {
-    // A torn or corrupt tail: everything after the last intact record is
+    // The zeros a killed run had written ahead (Reserve), or a torn or corrupt tail: everything after the last intact record is
     // unacknowledged work from a crash. Cut it so appends stay parseable.
     if (FileTruncate(fd_, off) != 0) {
       HLOG(kError, "record log: truncating torn tail of {} failed: {}",
            path_, std::strerror(errno));
+    } else {
+      reserved_ = off;
     }
   }
   return n;
@@ -304,13 +342,17 @@ bool RecordLog::Append(clio::run::u32 type, const std::string &payload) {
   Frame(type, payload, &rec);
   std::lock_guard<std::mutex> g(mu_);
   if (fd_ < 0) return true;
-  if (!WriteAll(fd_, rec.data(), rec.size())) {
+  Reserve(rec.size());
+  if (!WriteAll(fd_, rec.data(), rec.size(), end_)) {
+    // The next record goes over what this one left.
     const int e = errno;
     HLOG(kError, "record log: append to {} failed: {}", path_,
          std::strerror(e));
     errno = e;
     return false;
   }
+  end_ += rec.size();
+  reserved_ = std::max(reserved_, end_);
   since_compact_ += rec.size();
   unsynced_ = true;
   return true;
@@ -321,44 +363,62 @@ bool RecordLog::Append(clio::run::u32 type, const std::string &payload) {
  * size a log had when it was last synced. A test that simulates a power loss
  * cuts the log back to it. Unset: one cached getenv.
  * @param path the log, just synced (its mutex held)
+ * @param size where its last synced record ends
  */
-static void TestNoteSynced(const std::string &path) {
+static void TestNoteSynced(const std::string &path, clio::run::u64 size) {
   static const bool on = std::getenv("CLIO_TEST_RECORD_LOG_SYNCED") != nullptr;
   if (!on) return;
-  std::error_code ec;
-  const auto size = std::filesystem::file_size(path, ec);
-  if (!ec) std::ofstream(path + ".synced") << size << "\n";
+  std::ofstream(path + ".synced") << size << "\n";
 }
 
 bool RecordLog::Sync() {
+  // The flush runs outside mu_, so that records go on being appended. fd_
+  // changes only with sync_mu_ held; a second Sync waits for the first.
+  std::lock_guard<std::mutex> sg(sync_mu_);
+  int fd = -1;
+  clio::run::u64 end = 0;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    if (fd_ < 0) return true;
+    if (sync_failed_) return false;
+    if (!unsynced_) return true;
+    fd = fd_;
+    end = end_;
+    unsynced_ = false;  // an append from here on sets it again
+    syncing_ = true;
+  }
+  const bool ok = FileSync(fd) == 0;
+  const int err = errno;
   std::lock_guard<std::mutex> g(mu_);
-  if (fd_ < 0) return true;
-  if (!unsynced_) return true;
-  if (FileSync(fd_) != 0) {
-    HLOG(kError, "record log: fsync of {} failed: {}", path_,
-         std::strerror(errno));
+  syncing_ = false;
+  if (!ok) {
+    // The kernel may have dropped the pages: a retry could report success
+    // for records that are gone.
+    sync_failed_ = unsynced_ = true;
+    HLOG(kError, "record log: fsync of {} failed: {}; later syncs fail until "
+         "the log is rewritten", path_, std::strerror(err));
     return false;
   }
-  unsynced_ = false;
-  TestNoteSynced(path_);
+  TestNoteSynced(path_, end);
   return true;
 }
 
 bool RecordLog::Unsynced() {
   std::lock_guard<std::mutex> g(mu_);
-  return fd_ >= 0 && unsynced_;
+  return fd_ >= 0 && (unsynced_ || syncing_);
 }
 
 bool RecordLog::Rewrite(
     const std::vector<std::pair<clio::run::u32, std::string>> &records) {
   std::string buf;
   for (const auto &r : records) Frame(r.first, r.second, &buf);
+  std::lock_guard<std::mutex> sg(sync_mu_);
   std::lock_guard<std::mutex> g(mu_);
   if (path_.empty()) return false;
   const std::string tmp = path_ + ".compact";
   int tfd = FileOpen(tmp, O_WRONLY | O_CREAT | O_TRUNC);
   if (tfd < 0) return false;
-  bool ok = WriteAll(tfd, buf.data(), buf.size()) && FileSync(tfd) == 0;
+  bool ok = WriteAll(tfd, buf.data(), buf.size(), 0) && FileSync(tfd) == 0;
   FileClose(tfd);
 #ifdef _WIN32
   // Windows cannot replace a file that is open; drop ours first. On a failed
@@ -375,7 +435,7 @@ bool RecordLog::Rewrite(
   if (!ok || ec) {
     std::filesystem::remove(tmp, ec);
 #ifdef _WIN32
-    if (fd_ < 0) fd_ = FileOpen(path_, O_RDWR | O_APPEND);
+    if (fd_ < 0) fd_ = FileOpen(path_, O_RDWR);
 #endif
     return false;
   }
@@ -383,12 +443,14 @@ bool RecordLog::Rewrite(
   // loss brings back the old file, and records appended to the new one
   // (fsynced or not) are gone with it.
   SyncParentDir(path_);
-  TestNoteSynced(path_);
-  int nfd = FileOpen(path_, O_RDWR | O_APPEND);
+  TestNoteSynced(path_, buf.size());
+  int nfd = FileOpen(path_, O_RDWR);
   if (nfd < 0) return false;
   if (fd_ >= 0) FileClose(fd_);
   fd_ = nfd;
   since_compact_ = 0;
+  end_ = reserved_ = buf.size();
+  sync_failed_ = false;
   unsynced_ = false;  // the new file was fsynced before the rename
   return true;
 }

@@ -64,6 +64,7 @@ $ fusermount3 -u ~/clio-mnt
     <tr><td><code>CLIO_FS_POOL</code></td><td><code>clio_cte_hash_fs</code></td><td>Mount another filesystem pool, by name or <code>major.minor</code>.</td></tr>
     <tr><td><code>CLIO_FUSE_MAX_THREADS</code></td><td>64</td><td>The cap on FUSE worker threads (Linux, libfuse 3.12 and later).</td></tr>
     <tr><td><code>CLIO_FUSE_PERMISSIONS</code></td><td>on</td><td>Set to <code>0</code> to mount without <code>default_permissions</code> (the kernel then does not check mode bits).</td></tr>
+    <tr><td><code>CLIO_FUSE_GUARD</code></td><td>on</td><td>Set to <code>0</code> to run without the guard process, which frees programs using the mount if the mount is killed and cannot finish exiting.</td></tr>
   </tbody>
 </table></div>
 

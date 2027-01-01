@@ -12,6 +12,7 @@
 #include "clio_runtime/ipc/ipc_cpu2cpu_zmq.h"
 #include "clio_runtime/evlat.h"
 
+#include <cerrno>
 #include <unordered_map>
 
 namespace clio::run {
@@ -106,7 +107,13 @@ Future<TaskT> IpcCpu2Cpu::SendIn(IpcManager *ipc,
   ctp::lbm::ShmMpscTransport *conn = ipc->GetOrCreateShmConn(
       "clio-" + std::to_string(ipc->runtime_pid_) + "-shm-in-" +
       std::to_string(shard));
+  // A request that a dead runtime can't take stays pending, like one it had
+  // when it died: RecvOut notices, reconnects and sends it again.
+  auto runtime_gone = [ipc, future_shm] {
+    return ipc->SentToEarlierRuntime(*future_shm) || !ipc->IsServerAlive();
+  };
   if (conn == nullptr) {
+    if (runtime_gone()) return future;
     HLOG(kError, "IpcCpu2Cpu::SendIn: inbound SHM ring unavailable");
     task_ptr->SetComplete();  // unblock the waiter on the error path
     return future;
@@ -118,6 +125,7 @@ Future<TaskT> IpcCpu2Cpu::SendIn(IpcManager *ipc,
   archive << (*task_ptr);
   int send_rc = conn->Send(archive);
   if (send_rc != 0) {
+    if (send_rc == -EPIPE && runtime_gone()) return future;
     // A submit that never reached the daemon must FAIL the future, not hang
     // it (issue #774: every silent drop on this path turns into a client
     // parked forever in Future::Wait).

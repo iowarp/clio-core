@@ -876,6 +876,11 @@ compose:
     # Continuous flushing: start a flush whenever this many MiB of new dirty
     # data were written since the last one started, so flushing keeps pace
     # with the writes and an fsync finds little left to do. 0 = off.
+    # The flushes this cache starts by itself (this one and the timer's) leave
+    # a blob with a gap nobody wrote yet for up to 30 s after its last write,
+    # up to a quarter of the volatile core: the persistent core would write
+    # zeros into the gap, and the data that belongs there over them. An fsync,
+    # a full cache and a stop flush such blobs too.
     flush_dirty_mb: 256
     # Write around: a write of at least this many KiB to a blob this node owns
     # and holds no copy of goes straight to the persistent core. Buffering a
@@ -1106,6 +1111,10 @@ compose:
   #   CLIO_FUSE_MAX_THREADS       FUSE requests the mount serves at once.
   #                               Default 64. libfuse 3.12+ otherwise caps the
   #                               pool at 10. 0 = libfuse default.
+  #   CLIO_FUSE_GUARD             1 (default): a small process beside the
+  #                               mount (clio_fuse_guard, Linux) frees the
+  #                               programs using it if the mount is killed and
+  #                               cannot finish exiting. 0 = none.
   - mod_name: clio_cte_hash_fs
     pool_name: clio_cte_hash_fs
     pool_query: local
@@ -1189,10 +1198,9 @@ compose:
     # data_score: -1.0
     # data_score_head_pages: 1
     # 1 MiB pages to load ahead of many small reads that move through one file
-    # together (int, default -1: 32 in clio_cte_shm_hashfs, off in
-    # clio_cte_hash_fs; 0 = off). The pages are loaded into the shm
-    # write-through cache at their owners, so it does nothing useful without
-    # that cache in the chain.
+    # together (int, default -1: 32; 0 = off). Their owners load them into the
+    # cache in the chain: the shm write-through cache, or else the volatile
+    # core of the write-back cache. Without either it does nothing useful.
     # read_ahead_pages: -1
     # Stream pool holding every file's logical size and merging deferred
     # O_APPEND writes (see the clio_cte_stream entry). clio-fs assumes no
@@ -1211,8 +1219,8 @@ compose:
   #                          finish a conversion. No way back; needs about
   #                          35 MiB free. false: such a store is refused
   #   read_ahead_pages: 32   1 MiB pages to load ahead of many small reads that
-  #                          move through one file together, into the shm
-  #                          write-through cache below (0: off)
+  #                          move through one file together, into the
+  #                          cache below: shm, or write-back (0: off)
 
   # === Mounting a filesystem pool (clio_cte_fuse, #1518) ===
   # clio_cte_fuse mounts whichever filesystem pool is composed; it names no
