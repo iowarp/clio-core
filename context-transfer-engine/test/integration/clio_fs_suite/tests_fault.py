@@ -4800,9 +4800,9 @@ def t_synced_size_standin_dies(ctx):
   that acknowledged the sizes is killed too, before the home returns. With
   one remote copy, what the files held before the outage is then on no live
   node: EIO is allowed, an old size is not. Once the home is back, with the
-  stand-in still down, every size must be right: the copy that survived has
-  it. The pages the home owns are read only when the stand-in is back, which
-  alone has their newer data (#1566, #1695) (#1690)."""
+  stand-in still down, the home knows that it lacks changes and may refuse
+  what it has (#1801), but not show an old size. When the stand-in is back
+  too, all is right (#1566, #1695) (#1690)."""
   n = len(ctx.hosts)
   victim, standin = n - 2, n - 1  # the first live container after the home
   files, held, wrong = [], [], {}
@@ -4819,13 +4819,17 @@ def t_synced_size_standin_dies(ctx):
                       victim, inos)
   _bring_back(ctx, victim)
   when = 'home back, stand-in down'
+  refused = 0
   for i in live + [victim]:
     for kind, k, p in files:
-      size = ctx.ok(i, 'stat', path=p)['size']
-      if size != _SZ_STEPS * _SZ_STEP:
-        wrong.setdefault((when, kind), set()).add((k, size))
-  _check_sizes(ctx, when, [f for f in files if page_owner(
-      inos[f[2]], 0, n) != victim], live + [victim], wrong)
+      r = ctx.verdict(i, 'stat', path=p)
+      if not r.get('ok'):
+        ctx.check(_copy_away(r.get('err')),
+                  f'{when}: stat({p}) on node {i}: {r.get("err")}')
+        refused += 1
+      elif r['ret']['size'] != _SZ_STEPS * _SZ_STEP:
+        wrong.setdefault((when, kind), set()).add((k, r['ret']['size']))
+  ctx.note(f'{when}: {refused} of {len(files) * (len(live) + 1)} refused')
   _return_and_check(ctx, standin, files, held, wrong)
   _report_sizes(ctx, files, wrong)
 
