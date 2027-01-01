@@ -413,6 +413,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** @return JSON members for CopyLists(): what the sweep is doing, and what
    *  keeps it from sending the copies what they missed */
   std::string WhyNotCaughtUp();
+  /** @return JSON members for CopyLists(): per peer, the last question what it
+   *  owes this node, and its answer */
+  std::string WhatPeersOwe();
   /** Note what the sweep does from now on. @param step a string literal */
   void SweepStep(const char *step);
 
@@ -556,6 +559,16 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Owners a PushHandoff is running for (handoff_mu_): the sweep and an
    *  owner's pull must not push the same blobs at once. */
   std::unordered_set<clio::run::u32> pushing_;
+  /** The last step of handing a blob back to an owner. */
+  struct PushState {
+    std::string key_;         ///< BlobKey
+    const char *step_ = "";   ///< a string literal
+    SteadyNs at_ = 0;         ///< when it began
+    bool waits_ = false;      ///< not answered yet
+    clio::run::u32 rc_ = 0;   ///< the answer
+  };
+  std::unordered_map<clio::run::u32, PushState> push_states_;  ///< handoff_mu_
+  std::atomic<clio::run::u64> not_pushed_logged_ms_{0};
   /** Blobs whose copy on a holder container missed a change (the holder was
    *  down or the operation failed). HandoffSweep brings the holder up to date
    *  once it is alive; until then nothing is fetched from its copy. */
@@ -964,6 +977,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
     clio::run::Future<HandoffPullTask> fut_;
     SteadyNs sent_at_ = 0;
     OwedBlobs::Clock::time_point next_{};
+    clio::run::u32 last_rc_ = 0;  ///< of the last answer
   };
   std::shared_ptr<OwedState> owed_ = std::make_shared<OwedState>();
   std::unordered_map<clio::run::u32, OwedAsk> owed_asks_;  ///< owed_->mu_
@@ -1035,6 +1049,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  one stays until the owner says otherwise (kForget). */
   using MarkKey = std::pair<clio::run::u32, clio::run::u64>;
   std::map<clio::run::u32, std::map<MarkKey, OwedList::Mark>> marks_;
+  /** Per owner, its latest word that its copies here miss nothing. */
+  std::map<clio::run::u32, ChangeId> copies_current_;  ///< marks_mu_
   /** Marks about this container to be forgotten everywhere (owed_->mu_). */
   std::set<MarkKey> forget_;
   std::set<clio::run::u32> marks_unwritten_;  ///< owners; marks_mu_
@@ -1285,6 +1301,16 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param pushed receives the number of blobs handed back
    */
   clio::run::TaskResume PushHandoff(clio::run::u32 owner, clio::run::u32 *pushed);
+  /** Note that a step of handing `e` back begins. @param step a literal */
+  void NotePush(clio::run::u32 owner, const HandoffEntry &e, const char *step);
+  /** Note the answer to the step NotePush() named. @param rc return code */
+  void NotePushed(clio::run::u32 owner, clio::run::u32 rc);
+  /** Log, now and then, which step keeps a blob from being handed back.
+   *  @param owner the container it is for */
+  void LogNotPushed(clio::run::u32 owner);
+  /** @return JSON members for CopyLists(): what this node still has to hand
+   *  back, and the last step of doing so; empty if nothing */
+  std::string WhatIsNotHandedBack();
   /**
    * Copy this container's shadow of one blob to its owner.
    * @param e the blob

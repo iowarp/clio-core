@@ -388,6 +388,11 @@ bool Runtime::ChangeMarkLocked(const StandInMarkTask &task,
   if (task.op_ == StandInMarkTask::kForget) {
     return named && marks.erase(key) != 0;
   }
+  if (task.op_ == StandInMarkTask::kKeep && !named && owner == container_id_ &&
+      task.store_ == OwedList::Mark::kOldCopies) {
+    ChangeId &last = copies_current_[task.holder_];
+    if (last.Before(token)) last = token;
+  }
   const bool older =
       it == marks.end() || it->second.token_.boot_ < token.boot_ ||
       (it->second.token_.boot_ == token.boot_ &&

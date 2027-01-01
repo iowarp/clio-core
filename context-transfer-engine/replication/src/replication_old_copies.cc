@@ -76,10 +76,14 @@ void Runtime::AdoptOldCopies(const OwedList &list) {
   bool changed = false;
   for (const OwedList::Mark &m : list.marks_) {
     if (!m.OldCopies() || m.holder_ == container_id_) continue;
+    // An answer that the withdrawal of its mark has overtaken.
+    auto current = copies_current_.find(m.holder_);
+    if (current != copies_current_.end() &&
+        !current->second.Before(m.token_)) {
+      continue;
+    }
     OwedList::Mark &have = marks_[container_id_][{m.holder_, m.store_}];
-    const bool newer = have.token_.boot_ < m.token_.boot_ ||
-                       (have.token_.boot_ == m.token_.boot_ &&
-                        have.token_.seq_ < m.token_.seq_);
+    const bool newer = have.token_.Before(m.token_);
     if (newer) have = m;
     changed = changed || newer;
   }

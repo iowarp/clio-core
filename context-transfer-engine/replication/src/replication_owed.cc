@@ -65,11 +65,13 @@ std::string Runtime::ListOwedTo(clio::run::u32 owner) {
   const SteadyNs now = SteadyNow();
   list.holds_dead_ = !ContainerAlive(owner);
   list.marks_ = MarksAbout(owner);
+  // Before the look at the list: a withdrawal that comes in between is later.
+  const ChangeId token = NextChangeId();
   if (missed_.HasHolder(owner)) {
     OwedList::Mark m;
     m.holder_ = container_id_;
     m.store_ = OwedList::Mark::kOldCopies;
-    m.token_ = NextChangeId();
+    m.token_ = token;
     list.marks_.push_back(m);
   }
   list.store_ = MarkStore();
@@ -100,6 +102,7 @@ void Runtime::AskPeersLocked(const std::vector<clio::run::u32> &peers,
       if (!ask->second.fut_.IsComplete()) continue;
       OwedList list;
       ask->second.next_ = now + kOwedAskEvery;
+      ask->second.last_rc_ = ask->second.fut_->GetReturnCode();
       if (TakeAnswer(c, *ask->second.fut_, &list)) {
         ask->second.next_ +=
             std::chrono::milliseconds(list.blobs_.size() / kOwedPerMs);
