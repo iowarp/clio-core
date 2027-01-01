@@ -230,7 +230,7 @@ TEST_CASE("One missing peer that no mark names is not waited for",
           "[owed]") {
   Round r;
   r.live = {0};
-  REQUIRE(r.Known() == Lists::kRefuse);  // nobody answered
+  REQUIRE(r.Known() == Lists::kWait);  // 0 is up and has not answered
   r.Answer(0, Nothing());
   REQUIRE(r.Known() == Lists::kIn);
   REQUIRE(r.Check("a") == Verdict::kGo);
@@ -320,7 +320,7 @@ TEST_CASE("A write that replaces the blob ends the hold", "[owed]") {
   // The old change stays refused, however late it comes and however young it
   // then looks ...
   REQUIRE(r.Push("a", Change(1), 1, 3600) == Judgement::kStale);
-  r.Answer(2, OneBlob("a", 65, 100, {2}), 60);
+  r.Answer(2, OneBlob("a", 65, 100), 60);
   REQUIRE(r.Check("a") == Verdict::kGo);
   // ... but a change from a later absence must land.
   REQUIRE(r.Push("a", Change(2), 5, 61) == Judgement::kAsk);
@@ -422,7 +422,7 @@ TEST_CASE("A stand-in's write after the owner's lands", "[changes]") {
   Round r;
   REQUIRE(r.owed.Changed("a", kNow, 1).needed_);
   r.Answer(0, OwedList());
-  r.Answer(2, OneBlob("a", 3, 100, {2}), 5);
+  r.Answer(2, OneBlob("a", 3, 100), 5);
   REQUIRE(r.Check("a") == Verdict::kWait);
   REQUIRE(r.Push("a", Change(1), 3, 5) == Judgement::kLand);
 }
@@ -432,7 +432,7 @@ TEST_CASE("A change made before the owner's is void", "[changes]") {
   REQUIRE(r.owed.Changed("a", kNow, 1).needed_);  // before any list is in
   REQUIRE(r.owed.Changed("a", kNow, 1).needed_);  // and its newer time too
   REQUIRE(!r.owed.Changed("a", kNow, 0).needed_);  // nothing can be owed
-  const auto voided = r.owed.Answer(2, OneBlob("a", 9, 100, {2}),
+  const auto voided = r.owed.Answer(2, OneBlob("a", 9, 100),
                                     kNow + 5 * kSec, kNow + 6 * kSec);
   REQUIRE(voided.size() == 1);
   REQUIRE(voided[0].second == Change(1));
@@ -464,9 +464,9 @@ TEST_CASE("A slow answer decides nothing, a quick one does", "[changes]") {
   Round r;
   r.owed.Changed("a", kNow, 1);
   // Made 1 s after the owner's, but the answer took 4 s.
-  r.owed.Answer(2, OneBlob("a", 2, 100, {2}), kNow, kNow + 4 * kSec);
+  r.owed.Answer(2, OneBlob("a", 2, 100), kNow, kNow + 4 * kSec);
   REQUIRE(r.Push("a", Change(1), 2, 4) == Judgement::kAsk);
-  r.owed.Answer(2, OneBlob("a", 4, 100, {2}), kNow + 5 * kSec,
+  r.owed.Answer(2, OneBlob("a", 4, 100), kNow + 5 * kSec,
                 kNow + 5 * kSec);
   REQUIRE(r.Push("a", Change(1), 4, 5) == Judgement::kLand);
   // An answer overtaken by that one changes nothing.
@@ -527,7 +527,7 @@ TEST_CASE("Marks go only once every peer was asked", "[changes]") {
   REQUIRE(!owed.WantAsk(0));
   REQUIRE(owed.WantAsk(2));
   // It is back, with a change of "a" made after the owner's.
-  owed.Answer(2, OneBlob("a", 60, 100, {2}), SteadyNow(), SteadyNow());
+  owed.Answer(2, OneBlob("a", 60, 100), SteadyNow(), SteadyNow());
   owed.Prune({0, 2});
   REQUIRE(owed.Marks() == 1);
   REQUIRE(owed.ChangedAt("a") == old);
