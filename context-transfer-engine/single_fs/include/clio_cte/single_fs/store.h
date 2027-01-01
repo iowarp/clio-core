@@ -479,9 +479,10 @@ class Store {
   /**
    * Ask the core how much it can still store.
    * @param bytes receives it
+   * @param total if not null, receives how much it stores in all
    * @return 0 or EIO
    */
-  int FreeBytes(u64 *bytes);
+  int FreeBytes(u64 *bytes, u64 *total = nullptr);
 
  private:
   /**

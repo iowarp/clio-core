@@ -77,6 +77,12 @@ struct FsDirEntry {
   uint32_t mode = 0;  ///< kFsMode* type of the entry (0 if unknown)
 };
 
+/** How much a filesystem stores in all, and how much still fits. */
+struct FsSpace {
+  uint64_t total_bytes = 0;
+  uint64_t free_bytes = 0;
+};
+
 /** UtimensPath: leave this timestamp as it is. */
 inline constexpr int64_t kFsTimeOmit = -1;
 
@@ -232,6 +238,18 @@ class CLIO_CTE_GFS_API Filesystem {
    * and FtruncateFd; a filesystem that reserves space overrides it.
    */
   virtual int FallocateFd(int fd, int mode, FsOff offset, FsOff length);
+
+  /**
+   * The space of the whole filesystem, on all its nodes, in bytes of its
+   * storage: with replication a file takes its size once per copy.
+   * @param out receives it
+   * @return 0, or -1 with errno; the default is ENOSYS
+   */
+  virtual int SpaceInfo(FsSpace *out) {
+    (void)out;
+    errno = ENOSYS;
+    return -1;
+  }
 
   /** What a kernel mount may cache in front of this filesystem. */
   virtual FsCacheHints CacheHints() { return FsCacheHints(); }

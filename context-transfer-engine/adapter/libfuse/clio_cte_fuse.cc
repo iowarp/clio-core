@@ -1236,17 +1236,21 @@ int RemoveXattr(const char *path, const char *name) {
 
 int Statfs(const char *path, FuseStatvfs *sv) {
   (void)path;
+  constexpr uint64_t kBlock = 4096;
+  clio::cte::fs::FsSpace space;
+  errno = 0;
+  if (g_fs->SpaceInfo(&space) != 0) return Err();
   std::memset(sv, 0, sizeof(*sv));
-  sv->f_bsize = 1 << 20;
-  sv->f_blocks = 1ull << 30;
-  sv->f_bfree = 1ull << 30;
-  sv->f_bavail = 1ull << 30;
+  sv->f_bsize = kBlock;
+  sv->f_blocks = space.total_bytes / kBlock;
+  sv->f_bfree = space.free_bytes / kBlock;
+  sv->f_bavail = space.free_bytes / kBlock;
   sv->f_files = 1ull << 32;
   sv->f_ffree = 1ull << 32;
 #ifdef __APPLE__
   sv->f_iosize = 1 << 20;  // Darwin's statfs: no f_frsize / f_namemax
 #else
-  sv->f_frsize = 1 << 20;
+  sv->f_frsize = kBlock;
   sv->f_namemax = 255;
 #endif
   return 0;
