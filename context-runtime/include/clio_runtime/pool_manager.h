@@ -485,6 +485,15 @@ class PoolManager {
   void UpdatePoolMetadata(PoolId pool_id, const PoolInfo& info);
 
   /**
+   * Store a new pool's metadata unless a pool with its id or name exists, in
+   * one step: of two creates of one pool, one makes it and one joins it.
+   * @param pool_id the new pool's id
+   * @param info its metadata
+   * @return null if stored, else the id of the pool that exists
+   */
+  PoolId ClaimPool(PoolId pool_id, const PoolInfo &info);
+
+  /**
    * Check if pool manager is initialized
    * @return true if initialized, false otherwise
    */
