@@ -55,6 +55,12 @@ set(TASK_STAT_MODEL_TEST_SOURCES
   test_task_stat_model.cc
 )
 
+# Creates of one pool at once (#1832)
+set(POOL_CREATE_RACE_TEST_TARGET clio_run_pool_create_race_tests)
+set(POOL_CREATE_RACE_TEST_SOURCES
+  test_pool_create_race.cc
+)
+
 # LoadTaskArchive::bulk size bounds
 set(TASK_ARCHIVE_BULK_TEST_TARGET clio_run_task_archive_bulk_tests)
 set(TASK_ARCHIVE_BULK_TEST_SOURCES
@@ -339,6 +345,34 @@ set_target_properties(${TASK_STAT_MODEL_TEST_TARGET} PROPERTIES
 )
 
 set_target_properties(${TASK_STAT_MODEL_TEST_TARGET} PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+
+# Create pool create race test executable
+add_executable(${POOL_CREATE_RACE_TEST_TARGET} ${POOL_CREATE_RACE_TEST_SOURCES})
+
+target_include_directories(${POOL_CREATE_RACE_TEST_TARGET} PRIVATE
+  ${CLIO_RUN_ROOT}/include
+  ${CLIO_RUN_ROOT}/test  # For simple_test.h
+  ${CLIO_RUN_ROOT}/modules/admin/include  # For admin tasks
+  ${CLIO_RUN_ROOT}/modules/bdev/include   # For bdev tasks
+)
+
+target_link_libraries(${POOL_CREATE_RACE_TEST_TARGET}
+  clio_admin_runtime          # Admin module runtime
+  clio_admin_client           # Admin module client
+  clio_bdev_runtime           # Bdev module runtime
+  clio_bdev_client            # Bdev module client
+  ctp::cxx                       # ClioCtp library
+  ${CMAKE_THREAD_LIBS_INIT}       # Threading support
+)
+
+set_target_properties(${POOL_CREATE_RACE_TEST_TARGET} PROPERTIES
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+)
+
+set_target_properties(${POOL_CREATE_RACE_TEST_TARGET} PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
 )
 
@@ -1168,6 +1202,17 @@ if(CLIO_CORE_ENABLE_TESTS)
   )
   set_tests_properties(cr_task_stat_model_tests PROPERTIES
     ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;CLIO_TEST_MODE=1;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  # Creates of one pool at once (#1832). Own process: in-process runtime.
+  add_test(
+    NAME cr_pool_create_race
+    COMMAND ${POOL_CREATE_RACE_TEST_TARGET}
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_pool_create_race PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;CLIO_TEST_MODE=1;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10540"
     TIMEOUT 300
   )
 
@@ -2015,6 +2060,7 @@ set(_install_test_targets
   ${SAVE_LOAD_TASK_TEST_TARGET}
   ${LOCAL_TASK_ARCHIVE_TEST_TARGET}
   ${TASK_STAT_MODEL_TEST_TARGET}
+  ${POOL_CREATE_RACE_TEST_TARGET}
   ${TASK_ARCHIVE_BULK_TEST_TARGET}
   ${STREAMING_TEST_TARGET}
   ${RUNTIME_CLEANUP_TEST_TARGET}

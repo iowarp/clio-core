@@ -262,8 +262,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
            sp->GetReturnCode());
     }
     auto *pm = CLIO_POOL_MANAGER;
+    // Never the static container: it has no sizes, so each file read through
+    // it would look empty (#1832).
     clio::run::ContainerHold h =
-        pm->GetRealOrStaticContainer(cfg.stream_pool_id_).get();
+        pm->GetLocalContainer(cfg.stream_pool_id_).get();
     if (h && dynamic_cast<clio::cte::stream::Runtime *>(&*h) != nullptr) {
       stream_hold_ = h;
       // Deferred appends are merged into the same page blobs by the stream
@@ -275,6 +277,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     } else {
       HLOG(kError, "filesystem: no local stream container for pool {}",
            cfg.stream_pool_id_);
+      fields->return_code_ = EIO;  // every file would read as empty
+      CLIO_CO_RETURN;
     }
   }
   {
