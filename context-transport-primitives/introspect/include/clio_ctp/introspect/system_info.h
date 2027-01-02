@@ -297,6 +297,17 @@ class SystemInfo {
   CTP_DLL static bool BulkFault(void *addr, size_t size);
 
   /**
+   * BulkFault for a large range that is needed at once, by several threads of
+   * its own. Mapping new pages mostly clears them: one thread takes about
+   * 0.6 s per GiB, four a third of that, and more than four gain nothing.
+   * Returns when every page is mapped.
+   * @param addr Start of the range (any alignment; internally page-aligned).
+   * @param size Bytes to populate.
+   * @return As BulkFault.
+   */
+  CTP_DLL static bool BulkFaultParallel(void *addr, size_t size);
+
+  /**
    * Fault every page of [addr, addr+size) for writing by an atomic
    * compare-exchange of one byte per page with its own value: BulkFault's
    * portable fallback (the macOS path). Safe on a range other threads are writing concurrently -- unlike

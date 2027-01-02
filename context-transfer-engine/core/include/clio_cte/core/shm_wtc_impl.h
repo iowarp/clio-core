@@ -259,7 +259,7 @@ inline bool View::Format(const std::string &name,
   // Map every page of the segment now (MADV_POPULATE_WRITE: maps, never
   // alters contents): otherwise each first write to a 4 KiB page faults in
   // the writing client, ~256 faults per MiB absorbed.
-  ctp::SystemInfo::BulkFault(backend_.data_, backend_.data_capacity_);
+  ctp::SystemInfo::BulkFaultParallel(backend_.data_, backend_.data_capacity_);
   owner_ = true;
   mapped_ = true;
   alloc_ = backend_.MakeAlloc<WtcAlloc>();

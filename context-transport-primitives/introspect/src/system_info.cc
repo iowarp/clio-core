@@ -57,6 +57,9 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 #if CTP_HAS_POCO
 #include <Poco/Exception.h>
@@ -1095,6 +1098,30 @@ bool SystemInfo::BulkFault(void *addr, size_t size) {
 
   // Universal fallback (and the macOS primary path).
   TouchPages(reinterpret_cast<void *>(begin), end - begin);
+  return true;
+}
+
+bool SystemInfo::BulkFaultParallel(void *addr, size_t size) {
+  static constexpr size_t kThreads = 4;
+  static constexpr size_t kChunk = size_t(64) << 20;
+  if (addr == nullptr || size <= kChunk) return BulkFault(addr, size);
+  std::atomic<size_t> next{0};
+  const auto work = [addr, size, &next] {
+    for (size_t off; (off = next.fetch_add(kChunk)) < size;) {
+      BulkFault(static_cast<char *>(addr) + off, (std::min)(kChunk, size - off));
+    }
+  };
+  std::vector<std::thread> helpers;
+  for (size_t i = 1; i < (std::min)(kThreads, (size + kChunk - 1) / kChunk);
+       ++i) {
+    try {
+      helpers.emplace_back(work);
+    } catch (const std::system_error &) {
+      break;  // no more threads to be had: the others do its part
+    }
+  }
+  work();
+  for (std::thread &t : helpers) t.join();
   return true;
 }
 
