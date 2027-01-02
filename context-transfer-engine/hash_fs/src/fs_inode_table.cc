@@ -756,10 +756,13 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
                                                   : kHomeMovedPollUs));
       continue;
     }
-    if (!mine && lrc == EIO && BlockHome(dir, k) != home && attempt < 3) {
+    if ((lrc == EIO || (mine && lrc == EHOSTDOWN)) &&
+        BlockHome(dir, k) != home && attempt < 3) {
       // The home died while it was asked, and failover has since moved the
       // block to its successor, which holds its replica: ask there instead
-      // of failing a lookup the cluster can still answer.
+      // of failing a lookup the cluster can still answer. Or this node stood
+      // in for the home and lost that right while it read the block, since
+      // other nodes hear the home again: ask the home (#1839).
       continue;
     }
     if (!mine && lrc == EIO &&
@@ -982,6 +985,7 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   BlockLogInfo log;
   // From before the read: a peer lost during it makes the copy stale.
   slot->peer_loss_ = PeerLossStamp();
+  CLIO_CO_AWAIT(TestHoldStandIn("load", NaturalBlockOwner(dir, k)));
   const clio::run::u64 hl_t0 = SteadyMs();
   CLIO_CO_AWAIT(ReadBlockBlob(dir, k, &slot->blk_, lrc, &log));
   if (SteadyMs() - hl_t0 >= 2000) {

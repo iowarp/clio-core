@@ -5591,6 +5591,59 @@ def _check_listed(ctx, want, when):
                 f'extra: {sorted(have - names)[:50]}')
 
 
+@test('load_waits_for_returning_home', 'fault', min_nodes=4,
+      redeploy_after=True, timeout=900, needs_replication=True)
+def t_load_waits_for_returning_home(ctx):
+  """A stand-in is about to read a directory block when the other nodes hear
+  the block's home again and it does not yet: it may no longer stand in. A
+  create that waits for the block must wait for the home, not fail (#1839)."""
+  victim, standin, t_end = len(ctx.hosts) - 1, 0, {}
+  d = _dirs_homed_on(ctx, victim, 1, 'ld')[0]
+  log = [_log_size(ctx, h) for h in ctx.hosts]
+  _take_down(ctx, victim)
+  for i in range(victim):
+    ctx.check(_await_log(ctx, ctx.hosts[i],
+                         rf'Node {victim} \(.*marked as DEAD', log[i], 120),
+              f'node{i} never held node{victim} dead')
+  time.sleep(5)
+  link = f'{ctx.cl.local_root}/test_partition'
+  heard = _log_size(ctx, ctx.hosts[standin])
+  sh(ctx.hosts[standin], f'echo o{victim} > {link}')
+  ctx.cl.hold_standin(ctx.hosts[standin], 'load')
+
+  def create(_):
+    r = ctx.ok(1, 'sh', cmd=f'touch {d}/new', timeout=200)
+    t_end['created'] = time.time()
+    return r
+
+  def back(_):
+    time.sleep(5)
+    _bring_back(ctx, victim)
+
+  def release(_):
+    said = _await_log(ctx, ctx.hosts[standin], 'too few to take over', heard,
+                      80)
+    t_end['released'] = time.time()
+    ctx.cl.hold_standin(ctx.hosts[standin], None)
+    time.sleep(3)
+    ctx.cl.heal(ctx.hosts[standin])
+    return said
+
+  try:
+    made, _, said = parallel(lambda f: f(None), [create, back, release])
+  finally:
+    ctx.cl.hold_standin(ctx.hosts[standin], None)
+    ctx.cl.heal(ctx.hosts[standin])
+  for o in (made, _, said):
+    if isinstance(o, Exception):
+      raise o
+  ctx.check(said and t_end['created'] > t_end['released'],
+            'the create did not wait for a stand-in that lost its right: '
+            'nothing was tested')
+  ctx.check(made['rc'] == 0, f'the create fails: {made["err"]}')
+  _check_listed(ctx, {d: {'probe', 'new'}}, 'after the return')
+
+
 @test('split_waits_for_returning_home', 'fault', min_nodes=4,
       redeploy_after=True, timeout=1500, needs_replication=True)
 def t_split_waits_for_returning_home(ctx):
