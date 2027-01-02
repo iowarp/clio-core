@@ -185,12 +185,12 @@ def t_standin_change_survives(ctx):
   for p in files:
     ctx.ok(0, 'chmod', path=p, mode=0o640, timeout=110)
   _stop_node(ctx, owner)
-  _refuse_start(ctx, holder)
+  _refuse_start(ctx, holder, timeout=60)
   time.sleep(30)
   acked = [p for p in files[:8] if ctx.call(0, 'chmod', path=p, mode=0o600,
                                             timeout=110).get('ok')]
   _stop_node(ctx, holder)
-  up = _refuse_start(ctx, holder)
+  up = _refuse_start(ctx, holder, timeout=60)
   time.sleep(10)
   _start_node(ctx, owner)
   if not up:

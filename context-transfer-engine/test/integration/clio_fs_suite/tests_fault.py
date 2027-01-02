@@ -5910,13 +5910,14 @@ def _refuse_change(ctx, node, files, seed, size=65536):
     ctx.ok(node, 'close', h=h)
 
 
-def _refuse_start(ctx, i, mount=True):
-  """Start node i. A refusing node's mount may fail; tell whether it is up."""
+def _refuse_start(ctx, i, mount=True, timeout=300):
+  """Start node i. A refusing node's mount may fail: wait `timeout` seconds
+  for it and tell whether it is up."""
   h, cl = ctx.hosts[i], ctx.cl
   cl.start_runtime(h)
   ctx.check(cl.runtime_up(h) is True, f'node{i}: runtime did not start')
   cl.agents.pop(h, None)
-  return cl.mount(h, timeout=300) is True if mount else None
+  return cl.mount(h, timeout=timeout) is True if mount else None
 
 
 def _refuse_wrong(ctx, nodes, files, seed, size=65536):
