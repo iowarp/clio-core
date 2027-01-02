@@ -265,8 +265,33 @@ class LinuxAioAsyncIO : public AsyncIO {
     return regular_fd_;
   }
 
+  /** Start of the completion ring, which the kernel maps at the context's
+   *  address (struct aio_ring in fs/aio.c). */
+  struct RingHeader {
+    unsigned id_;
+    unsigned nr_;
+    unsigned head_;  ///< next completion to take
+    unsigned tail_;  ///< where the kernel puts the next one
+    unsigned magic_;
+  };
+  static constexpr unsigned kRingMagic = 0xa10a10a1;
+
+  /**
+   * Whether no completion is waiting, without a system call: a worker looks
+   * every few microseconds for each request in flight. A completion missed
+   * here is seen at the next look.
+   * @return false when one may be waiting, or the ring is of an unknown layout
+   */
+  bool NothingCompleted() const {
+    auto *ring = reinterpret_cast<RingHeader *>(aio_ctx_);
+    if (ring == nullptr || ring->magic_ != kRingMagic) return false;
+    return __atomic_load_n(&ring->head_, __ATOMIC_ACQUIRE) ==
+           __atomic_load_n(&ring->tail_, __ATOMIC_ACQUIRE);
+  }
+
   void HarvestCompletions() {
     // Called with mutex_ held
+    if (NothingCompleted()) return;
     const int kMaxEvents = 32;
     struct io_event events[kMaxEvents];
     memset(events, 0, sizeof(events));  // Ensure MSan tracks kernel-written data
