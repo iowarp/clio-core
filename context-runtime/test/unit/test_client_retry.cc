@@ -53,6 +53,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -251,7 +252,9 @@ class HalfAnswer {
  * @return true when the pool was created in time
  */
 bool CreatePoolInTime(clio::run::u32 major) {
-  auto rc = std::make_shared<std::atomic<int>>(-1);
+  // Not a return code: a request nobody answered ends with -1.
+  constexpr int kPending = std::numeric_limits<int>::min();
+  auto rc = std::make_shared<std::atomic<int>>(kPending);
   std::thread([rc, major] {
     const clio::run::PoolId id(major, 0);
     clio::run::bdev::Client client(id);
@@ -261,7 +264,7 @@ bool CreatePoolInTime(clio::run::u32 major) {
     task.Wait();
     *rc = static_cast<int>(task->GetReturnCode());
   }).detach();
-  for (int i = 0; i < 600 && rc->load() == -1; ++i) {
+  for (int i = 0; i < 600 && rc->load() == kPending; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   return rc->load() == 0;
@@ -343,6 +346,42 @@ TEST_CASE("ClientRetry - Requests While Runtime Is Gone SHM",
   for (auto &t : threads) t.join();
   REQUIRE(up);
   REQUIRE(good.load() == kRequests);
+}
+
+/**
+ * The retry limit holds for an outage, not for each request made during it: a
+ * program that needs several requests hung for minutes (#1843). The next
+ * runtime is used all the same.
+ */
+TEST_CASE("ClientRetry - One Limit Per Outage SHM", "[client_retry][shm]") {
+  constexpr int kLimitSec = 15;
+  setenv("CLIO_CLIENT_RETRY_TIMEOUT", std::to_string(kLimitSec).c_str(), 1);
+  clio::run::test::RuntimeServer first;
+  REQUIRE(first.Start());
+  REQUIRE(first.WaitForReady());
+  setenv("CLIO_IPC_MODE", "SHM", 1);
+  setenv("CLIO_WITH_RUNTIME", "0", 1);
+  REQUIRE(CLIO_INIT(RuntimeMode::kClient, false));
+  REQUIRE(CreatePoolInTime(8400));
+  first.Kill();
+  const auto seconds_since = [](std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t)
+        .count();
+  };
+  const auto killed = std::chrono::steady_clock::now();
+  REQUIRE_FALSE(CreatePoolInTime(8401));
+  const double first_sec = seconds_since(killed);
+  INFO("the first request failed after " << first_sec * 1000 << " ms");
+  REQUIRE(first_sec >= kLimitSec - 1);
+  const auto later = std::chrono::steady_clock::now();
+  for (int i = 0; i < 3; ++i) REQUIRE_FALSE(CreatePoolInTime(8402 + i));
+  const double later_sec = seconds_since(later);
+  INFO("three more failed after " << later_sec * 1000 << " ms");
+  REQUIRE(later_sec < 2 * kLimitSec);
+  clio::run::test::RuntimeServer second;
+  REQUIRE(second.Start());
+  REQUIRE(second.WaitForReady());
+  REQUIRE(CreatePoolInTime(8410));
 }
 
 TEST_CASE("ClientRetry - Server Restart TCP", "[client_retry][tcp]") {

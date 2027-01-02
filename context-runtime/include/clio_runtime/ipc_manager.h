@@ -2743,6 +2743,7 @@ class IpcManager {
 
   // Client-side retry configuration
   // Semantics: 0 = fail immediately, -1 = wait forever, >0 = timeout in seconds
+  // from the start of the outage. Later tasks try once and fail (#1843).
   std::atomic<u64> client_generation_{0};  // Cached server generation at connect time
   float client_retry_timeout_ =
       60.0f;                        // CLIO_CLIENT_RETRY_TIMEOUT (default 60s)
@@ -2750,6 +2751,9 @@ class IpcManager {
   std::atomic<bool> reconnecting_{false};  // Guards against recursive reconnect
   /** Held by the one thread that reconnects. */
   std::timed_mutex reconnect_mutex_;
+  /** When the first task noticed the present outage (steady clock ticks);
+   *  0 = a runtime answers. */
+  std::atomic<i64> outage_since_ns_{0};
   /** Reconnects that succeeded: tells a waiting thread that one happened. */
   std::atomic<u64> reconnects_{0};
   /** This process's identity towards runtimes, and its last request number
@@ -2762,8 +2766,13 @@ class IpcManager {
   /** Set while ReattachShm swaps mappings and the response ring. */
   std::atomic<bool> shm_rebuilding_{false};
 
+  /** When the outage a task noticed began, which may be earlier.
+   *  @param noticed when the task noticed it
+   *  @return when the first task did */
+  std::chrono::steady_clock::time_point OutageSince(
+      std::chrono::steady_clock::time_point noticed);
   /** Body of WaitForServerAndReconnect, under reconnect_mutex_; `noticed` is
-   *  when it was called. */
+   *  when the outage was. */
   bool ReconnectLocked(std::chrono::steady_clock::time_point start,
                        std::chrono::steady_clock::time_point noticed,
                        float max_sec);
