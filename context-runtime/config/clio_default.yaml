@@ -790,8 +790,25 @@ compose:
     # are left of the blobs it lists: reading them fails with an I/O error
     # until they are replaced or deleted. To accept the older copies instead,
     # stop the node, remove the ".missed" file and start it again.
-    # Default: "" (memory only).
+    # Default: "", which means "<metadata_log_path of the core pool>.
+    # handoff_<this pool's id>". Without a metadata_log_path the lists are kept
+    # in memory only, and the log warns about it at the start. "none": always
+    # in memory only. A restart then forgets them, and old data can come back.
     # handoff_log_path: "/var/lib/clio/cte_handoff_log"
+    # stand_in_needs_mark: with three or more nodes, a node changes blobs of
+    #   one that is down only once a third node has noted that on its disk.
+    #   Without a third node such changes fail with "Host is down". In return
+    #   a node can start while one other node is down: the notes tell whether
+    #   that one has changes it lacks. If so, or if it can't be known, the
+    #   node refuses its data ("Host is down") until the other one is back
+    #   (its log names it; `clio-run pool give-up` ends the wait).
+    #   The same goes for a change of its own blobs that the node with their
+    #   copies misses: while the changed node is down, the other one refuses
+    #   those blobs rather than serve the older copies.
+    #   false: changes go on without a third node, and a node that was down
+    #   refuses its data until every other node has answered. With two nodes
+    #   it is always like that. Default: true.
+    # stand_in_needs_mark: true
 
   # === Write-back cache ===
   # Sits over the two disconnected cores and owns every durability

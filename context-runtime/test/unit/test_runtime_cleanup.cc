@@ -41,6 +41,8 @@
 #include "../simple_test.h"
 
 #ifndef _WIN32
+#include <chrono>
+#include <filesystem>
 #include <signal.h>
 #include <cstdio>
 #include <sys/wait.h>
@@ -259,6 +261,33 @@ TEST_CASE("Cleanup - ClearUserIpcs keeps live clients' plain-file segments",
   REQUIRE(kept_ring);
   REQUIRE(gone_seg);
   REQUIRE(gone_ring);
+}
+
+// A runtime makes its segments and its socket before its pid record. Where
+// they are plain files, one starting beside it on another port took them for
+// leftovers and deleted them, and the first never became reachable.
+TEST_CASE("Cleanup - ClearUserIpcs keeps files of a runtime that is starting",
+          "[cleanup][ipc][shm]") {
+  REQUIRE(InitializeRuntime());
+  auto *ipc = CLIO_IPC;
+  REQUIRE(ipc != nullptr);
+
+  // No pid record exists for these ports.
+  const std::string new_seg = TouchMemfdEntry("chi_main_segment_test_64990");
+  const std::string new_sock = TouchMemfdEntry("clio_64990.ipc");
+  const std::string old_seg = TouchMemfdEntry("chi_main_segment_test_64980");
+  std::filesystem::last_write_time(
+      old_seg, std::filesystem::file_time_type::clock::now() -
+                   std::chrono::minutes(10));
+  ipc->ClearUserIpcs();
+  const bool kept_seg = PathExists(new_seg), kept_sock = PathExists(new_sock);
+  const bool gone = !PathExists(old_seg);
+
+  std::remove(new_seg.c_str());
+  std::remove(new_sock.c_str());
+  REQUIRE(kept_seg);
+  REQUIRE(kept_sock);
+  REQUIRE(gone);
 }
 #endif
 

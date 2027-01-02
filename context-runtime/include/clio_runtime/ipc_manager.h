@@ -2032,7 +2032,9 @@ class IpcManager {
    * from previous runs or crashed processes. Entries a live process still
    * owns are kept: a /proc symlink to a live pid, a plain-file segment named
    * for a live pid ("clio_<pid>_<idx>", "clio-<pid>-..."; how macOS and BSD
-   * back segments), and files of a live runtime on another port.
+   * back segments), and files of a live runtime on another port. So are plain
+   * files of another port from the last minute: that runtime may be starting,
+   * and has no pid record yet.
    *
    * @return Number of memfd symlinks successfully removed
    */

@@ -434,6 +434,9 @@ def t_undecided_store(ctx):
   lost = 'this node lost its store (container'
   before = _log_count(ctx, a.e, lost)
   _start(ctx, a.e, wait=20)
+  end = time.time() + 60  # a slow node needs longer
+  while _log_count(ctx, a.e, lost) == before and time.time() < end:
+    time.sleep(2)
   found = _log_count(ctx, a.e, lost) - before
   ctx.check(found == 1, f'node e did not find out once: {found}')
   outage('known to be replaced')
@@ -475,12 +478,11 @@ def t_holes_of_whole_stores(ctx):
   a.all_right('all nodes back')
 
 
-@test('old_disk_put_back', 'fault', min_nodes=3, redeploy_after=True,
-      timeout=2400, needs_replication=True)
-def t_old_disk_put_back(ctx):
+def _old_disk_back(ctx, held=0):
   """Node e ran with a new disk for a while and gets its old one back while
-  node h is down: what was made in between is missing on that disk, and must
-  not read as zeros, from the first moment on."""
+  node h is down: what was made in between must not read as zeros.
+  @param held for how many seconds node e then gets no answers about its store
+  (a test hook); they come after that"""
   cl, a = ctx.cl, _Away(ctx)
   h = ctx.hosts[a.e]
   ctx.check(a.make(a.h, 'before', _SIZE, 1), 'no file with a page of node e')
@@ -502,10 +504,21 @@ def t_old_disk_put_back(ctx):
     _take_down(ctx, i)
   rc, out = sh(h, f'rm -rf {data} && mv {old} {data}', timeout=60)
   ctx.check(rc == 0, f'could not put the old disk back: {out}')
-  cl.start_runtime(h)
-  seen, end = set(), time.time() + 40
-  while time.time() < end:
-    seen |= {a.read(a.v, p) for p in files}
+  hold = f'{cl.local_root}/{_HOLD}'
+  seen = set()
+  try:
+    if held:
+      sh(h, f'touch {hold}')
+      cl.extra_env['CLIO_TEST_HOLD_STORE_IDS_FILE'] = hold
+    cl.start_runtime(h)
+    for secs in ([held] if held else []) + [40]:
+      end = time.time() + secs
+      while time.time() < end:
+        seen |= {a.read(a.v, p) for p in files}
+      sh(h, f'rm -f {hold}')
+  finally:
+    cl.extra_env.pop('CLIO_TEST_HOLD_STORE_IDS_FILE', None)
+    sh(h, f'rm -f {hold}')
   ctx.note(f'with the old disk: {sorted(seen)}')
   ctx.check(seen <= {'error', 'right', 'no open'},
             f'with the old disk: {sorted(seen)}')
@@ -513,6 +526,20 @@ def t_old_disk_put_back(ctx):
   _start(ctx, a.h, wait=15)
   _mount(ctx, a.e, a.h)
   a.all_right('node h is back')
+
+
+@test('old_disk_put_back', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=2400, needs_replication=True)
+def t_old_disk_put_back(ctx):
+  """An old disk is put back: no zeros, from the first moment on."""
+  _old_disk_back(ctx)
+
+
+@test('old_disk_late_answers', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=2400, needs_replication=True)
+def t_old_disk_late_answers(ctx):
+  """The same, but the other nodes take long to say that it is an old one."""
+  _old_disk_back(ctx, held=40)
 
 
 @test('cut_to_nothing_before_fetch', 'fault', min_nodes=3, redeploy_after=True,

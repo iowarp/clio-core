@@ -274,8 +274,8 @@ clio::run::TaskResume Runtime::PutSuperseded(std::string key,
       const bool round = OwedRound();
       if (round) StepOwedLocked();
       *newer = owed_->blobs_.NewerThan(key, written);
-      // Giving up on a missing list ends this too (SettleRoundLocked).
-      if (*newer || !round || owed_lists_in_) break;
+      // Refused next, if this owner can't know what it missed.
+      if (*newer || !round || owed_lists_in_ || refusing_.load()) break;
     }
     CLIO_CO_AWAIT(clio::run::yield(kListPollUs));
   }
@@ -326,6 +326,7 @@ clio::run::TaskResume Runtime::AskPeer(clio::run::u32 peer, bool *ok) {
     const SteadyNs answered = SteadyNow();
     std::lock_guard<std::mutex> g(owed_->mu_);
     LogVoided(owed_->blobs_.Answer(peer, list, asked, answered));
+    AdoptOldCopies(list);
     unsettled_.store(owed_->blobs_.Unsettled(), std::memory_order_release);
     *ok = true;
   }
@@ -451,6 +452,9 @@ clio::run::TaskResume Runtime::HandoffPush(
   CLIO_CO_AWAIT(AdmitHandback(key, task->Id(), task->age_plus_one_, received,
                               &hold, &hb));
   if (hb == Handback::kStale) {
+    bool kept = false;
+    CLIO_CO_AWAIT(KeepRefused(task, &kept));
+    if (kept) CLIO_CO_RETURN;
     SteadyNs at = 0;
     {
       std::lock_guard<std::mutex> g(owed_->mu_);
@@ -497,6 +501,8 @@ clio::run::TaskResume Runtime::HandoffPush(
     if (task->op_ != HandoffPushTask::kDelete) {
       NoteCopiesMissed(tag, name, task->Id().Container());
     }
+    CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
+    if (task->GetReturnCode() != 0) CLIO_CO_RETURN;  // it is sent again
     LogHandback(tag, name, task->offset_, task->age_plus_one_, false, 0);
     // The end of a round drops what the caches above hold from before it. One
     // that landed later (its stand-in was down when this node returned) must

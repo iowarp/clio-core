@@ -4542,6 +4542,25 @@ int PidFromSegmentName(const std::string &name) {
   return 0;
 }
 
+/**
+ * Whether a plain file may belong to a runtime that is starting right now.
+ *
+ * A runtime makes its segments and socket before it writes its pid record.
+ * Where segments are plain files (macOS, BSD) nothing names their owner until
+ * then, and a runtime starting beside it on another port deleted them.
+ * @param name the file's name, without the directory
+ * @param path the file
+ * @return true if it is too young to be taken for a leftover
+ */
+bool MayBeStarting(const std::string &name, const std::string &path) {
+  constexpr std::chrono::seconds kStarting{60};
+  if (PidFromSegmentName(name) != 0) return false;  // its name tells its owner
+  std::error_code ec;
+  const auto written = std::filesystem::last_write_time(path, ec);
+  return !ec && std::filesystem::file_time_type::clock::now() - written <
+                    kStarting;
+}
+
 }  // namespace
 
 size_t IpcManager::ClearUserIpcs() {
@@ -4647,7 +4666,8 @@ size_t IpcManager::ClearUserIpcs() {
     } else {
       // Issue #877: a file named for ANOTHER port belongs to that port's
       // runtime. Keep it while that runtime's pid record names a live
-      // process; only a dead (or record-less) owner's files are swept.
+      // process; only a dead (or record-less) owner's files are swept, and
+      // plain files only once they are too old for a runtime that is starting.
       // Segment and socket names end in "_<port>" (optionally ".ipc"); the
       // client ROUTER socket is keyed on base+3, so try both readings.
       size_t last_underscore = name.rfind('_');
@@ -4667,6 +4687,7 @@ size_t IpcManager::ClearUserIpcs() {
               break;
             }
           }
+          if (!live_owner && ec && MayBeStarting(name, full_path)) continue;
           if (live_owner) {
             HLOG(kDebug,
                  "ClearUserIpcs: keeping {} (owned by a live runtime on "

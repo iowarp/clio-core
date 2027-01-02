@@ -180,6 +180,7 @@ clio::run::TaskResume Runtime::TagXattrNewTag(
     if (task->GetReturnCode() == 0) {
       missed_.Settle(tag, key, true);
       for (const clio::run::u32 c : missed) missed_.Note(c, tag, key, true);
+      CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
       CLIO_CO_RETURN;
     }
   } else {
@@ -199,6 +200,22 @@ clio::run::TaskResume Runtime::TagXattr(
     clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task) {
   CLIO_TASK_BODY_BEGIN
   const clio::run::u32 op = task->op_;
+  if (OwedRound()) {
+    // Which node's tag it is, is not known here: while this node doesn't know
+    // what it missed, none of them can be trusted.
+    bool ok = true;
+    CLIO_CO_AWAIT(AwaitKnown(&ok));
+    if (!ok) {
+      task->SetReturnCode(clio::cte::core::kDataAwayRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  // Whose tag it is, is not known here either, only that it is another's.
+  if ((task->flags_ & clio::cte::core::kTagXattrStandIn) != 0 &&
+      RefuseAnyOldCopy()) {
+    task->SetReturnCode(clio::cte::core::kDataAwayRc);
+    CLIO_CO_RETURN;
+  }
   const bool copied = op == clio::cte::core::kTagXattrSet ||
                       op == clio::cte::core::kTagXattrDel;
   // Taken before the core runs on this task object.
@@ -245,6 +262,7 @@ clio::run::TaskResume Runtime::TagXattr(
       if (!clio::cte::core::IsNodeLostRc(crc)) task->SetReturnCode(crc);
     }
   }
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -361,6 +379,7 @@ clio::run::TaskResume Runtime::CatchUpHolder(const MissedList::Work &work) {
     if (stored) done += static_cast<clio::run::u32>(good.size());
   }
   NoteRemirrorPass(holder, done, total);
+  marks_dirty_.store(true);  // its copies may all be current now
   HLOG(kInfo, "replication: re-copied {} of {} blob(s) and tag xattr(s) to "
        "container {} that missed them while down", done, total, holder);
   if (kept != 0) {
@@ -435,9 +454,55 @@ void Runtime::NoteCopiesMissed(const TagId &tag, const std::string &name,
 
 std::string Runtime::CopyLists() {
   const size_t missed = missed_.Size();
+  const std::string held = WhatIsNotHandedBack();
   return "{\"missed\": " + std::to_string(missed) +
          ", \"unknown\": " + std::to_string(missed_.NumUnknown()) +
-         ", \"compared\": " + std::to_string(compare_.Size()) + "}";
+         ", \"compared\": " + std::to_string(compare_.Size()) +
+         ", \"old_here\": " + std::to_string(old_copies_.load()) +
+         (missed == 0 && held.empty() && !OwedRound() && !unsettled_.load()
+              ? std::string()
+              : WhyNotCaughtUp() + WhatPeersOwe() + held) + "}";
+}
+
+std::string Runtime::WhyNotCaughtUp() {
+  const clio::run::u64 now = static_cast<clio::run::u64>(SteadyNow()) / 1000000;
+  std::string s = std::string(", \"sweep\": \"") + sweep_step_.load() +
+                  "\", \"sweep_step_ms\": " +
+                  std::to_string(now - sweep_step_ms_.load());
+  s += std::string(", \"round\": ") + (OwedRound() ? "1" : "0");
+  s += std::string(", \"unsettled\": ") + (unsettled_.load() ? "1" : "0");
+  s += std::string(", \"exposed\": ") + (Exposed() ? "1" : "0");
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  for (const auto &bo : remirror_backoff_) {
+    s += ", \"backoff_ms_" + std::to_string(bo.first) +
+         "\": " + std::to_string(bo.second.second);
+  }
+  return s;
+}
+
+std::string Runtime::WhatPeersOwe() {
+  const SteadyNs now = SteadyNow();
+  std::string s;
+  std::lock_guard<std::mutex> g(owed_->mu_);
+  s += ", \"pending\": " + std::to_string(owed_->blobs_.Pending());
+  s += std::string(", \"lists_in\": ") + (owed_lists_in_ ? "1" : "0");
+  for (const auto &a : owed_asks_) {
+    const std::string c = std::to_string(a.first);
+    const clio::run::u64 ms =
+        static_cast<clio::run::u64>(now - a.second.sent_at_) / 1000000;
+    s += ", \"asked_" + c + "_ms_ago\": " + std::to_string(ms);
+    s += ", \"waits_for_" + c + "\": " + (a.second.sent_ ? "1" : "0");
+    s += ", \"last_rc_" + c + "\": " + std::to_string(a.second.last_rc_);
+    const OwedList *list = owed_->blobs_.AnswerOf(a.first);
+    if (list == nullptr) continue;
+    s += ", \"owes_" + c + "\": " + std::to_string(list->blobs_.size());
+  }
+  return s;
+}
+
+void Runtime::SweepStep(const char *step) {
+  sweep_step_ms_.store(static_cast<clio::run::u64>(SteadyNow()) / 1000000);
+  sweep_step_.store(step);
 }
 
 clio::run::TaskResume Runtime::DeleteCopy(TagId tag, std::string name,
@@ -446,7 +511,8 @@ clio::run::TaskResume Runtime::DeleteCopy(TagId tag, std::string name,
   auto d = Self()->AsyncDelBlob(tag, name,
                                 clio::run::PoolQuery::DirectId(holder));
   CLIO_CO_AWAIT(d);
-  ok = d->GetReturnCode() == 0 || d->GetReturnCode() == kBlobNotFoundRc;
+  ok = d->GetReturnCode() == 0 ||
+       clio::cte::core::IsBlobAbsentRc(d->GetReturnCode());
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -668,6 +734,13 @@ clio::run::TaskResume Runtime::PutBlob(
                                   task.template Cast<clio::run::Task>()));
       CLIO_CO_RETURN;
     }
+    MarkHold mark;
+    clio::run::u32 refused = 0;
+    CLIO_CO_AWAIT(MayStandIn(owner, tag, name, &mark, &refused));
+    if (refused != 0) {
+      task->SetReturnCode(refused);
+      CLIO_CO_RETURN;
+    }
     task->context_.op_flags_ |= Context::kShadowCopy;
     CLIO_CO_AWAIT(PutBlobLocal(task));
     if (failover && task->GetReturnCode() == 0) {
@@ -716,10 +789,10 @@ clio::run::TaskResume Runtime::PutBlob(
   }
   OwedHold hold;
   if (OwedRound()) {
-    bool lost = false;
+    clio::run::u32 lost = 0;
     CLIO_CO_AWAIT(AwaitOwedPut(task, &hold, &lost));
-    if (lost) {
-      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    if (lost != 0) {
+      task->SetReturnCode(lost);
       CLIO_CO_RETURN;
     }
   }
@@ -783,6 +856,7 @@ clio::run::TaskResume Runtime::PutBlob(
                               config_.replica_score_, mirror_flags));
     mirror_flags = 0;  // the first range replaces, the others add to it
   }
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -868,7 +942,16 @@ clio::run::TaskResume Runtime::MultiPutBlob(
   }
   // Here every record is owned here, or every record is held for a dead
   // owner (a mixed batch went record by record above).
+  std::unique_ptr<MarkHold[]> marks;
   if (foreign > 0) {
+    clio::run::u32 refused = 0;
+    CLIO_CO_AWAIT(MayStandInBatch(batch, &marks, &refused));
+    if (refused != 0) {
+      task->num_ok_ = 0;
+      task->first_rc_ = refused;
+      task->SetReturnCode(refused);
+      CLIO_CO_RETURN;
+    }
     task->context_.op_flags_ |= Context::kShadowCopy;  // standing in
   }
   std::unique_ptr<OwedHold[]> holds;
@@ -926,6 +1009,8 @@ clio::run::TaskResume Runtime::FinishBatch(
                               config_.replica_score_,
                               desc.flags_ & clio::cte::core::kCtePutReplace));
   }
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
+  if (task->GetReturnCode() != 0) task->first_rc_ = task->GetReturnCode();
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -936,15 +1021,24 @@ clio::run::TaskResume Runtime::DelBlob(
   const TagId tag = task->tag_id_;
   const std::string name = task->blob_name_.str();
   OwedHold hold;
+  MarkHold mark;
   CompareStates::Hold no_compare;
+  if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0) {
+    clio::run::u32 refused = 0;
+    CLIO_CO_AWAIT(MayChangeForeign(tag, name, &mark, &refused));
+    if (refused != 0) {
+      task->SetReturnCode(refused);
+      CLIO_CO_RETURN;
+    }
+  }
   if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0 &&
       OwedRound() && OwnerOf(tag, name) == container_id_) {
     OwedOp op;
     op.whole_ = op.delete_ = true;
-    bool lost = false;
+    clio::run::u32 lost = 0;
     CLIO_CO_AWAIT(AwaitOwed(tag, name, op, &hold, &lost));
-    if (lost) {
-      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    if (lost != 0) {
+      task->SetReturnCode(lost);
       CLIO_CO_RETURN;
     }
   }
@@ -995,6 +1089,7 @@ clio::run::TaskResume Runtime::DelBlob(
     CLIO_CO_RETURN;
   }
   CLIO_CO_AWAIT(MirrorDelete(tag, name, container_id_));
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1023,13 +1118,22 @@ clio::run::TaskResume Runtime::TruncateBlob(
   const std::string name = task->blob_name_.str();
   const clio::run::u64 new_size = task->new_size_;
   OwedHold hold;
+  MarkHold mark;
+  {
+    clio::run::u32 refused = 0;
+    CLIO_CO_AWAIT(MayChangeForeign(tag, name, &mark, &refused));
+    if (refused != 0) {
+      task->SetReturnCode(refused);
+      CLIO_CO_RETURN;
+    }
+  }
   if (OwedRound() && OwnerOf(tag, name) == container_id_) {
     OwedOp op;
     op.whole_ = new_size == 0;
-    bool lost = false;
+    clio::run::u32 lost = 0;
     CLIO_CO_AWAIT(AwaitOwed(tag, name, op, &hold, &lost));
-    if (lost) {
-      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    if (lost != 0) {
+      task->SetReturnCode(lost);
       CLIO_CO_RETURN;
     }
   }
@@ -1068,8 +1172,9 @@ clio::run::TaskResume Runtime::TruncateBlob(
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTruncateBlob,
                               task.template Cast<clio::run::Task>()));
   const clio::run::u32 owner = OwnerOf(tag, name);
-  const bool gone = new_size == 0 && (task->GetReturnCode() == 0 ||
-                                      task->GetReturnCode() == kBlobNotFoundRc);
+  const bool gone =
+      new_size == 0 && (task->GetReturnCode() == 0 ||
+                        clio::cte::core::IsBlobAbsentRc(task->GetReturnCode()));
   if (gone && owner == container_id_) missed_.Settle(tag, name);
   // A blob that is missing here is cut to nothing at the copies all the same:
   // one there would come back after this node's next restart.
@@ -1100,10 +1205,12 @@ clio::run::TaskResume Runtime::TruncateBlob(
                                        clio::run::PoolQuery::DirectId(c));
     CLIO_CO_AWAIT(t);
     if (t->GetReturnCode() != 0 &&
-        !(new_size == 0 && t->GetReturnCode() == kBlobNotFoundRc)) {
+        !(new_size == 0 &&
+          clio::cte::core::IsBlobAbsentRc(t->GetReturnCode()))) {
       NoteRemirror(c, tag, name);
     }
   }
+  CLIO_CO_AWAIT(MarkMissedCopies(task.template Cast<clio::run::Task>()));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1129,6 +1236,56 @@ clio::run::Future<HandoffPushTask> Runtime::SendPush(
       data, config_.cache_score_, e.id_, age_plus_one));
 }
 
+void Runtime::NotePush(clio::run::u32 owner, const HandoffEntry &e,
+                       const char *step) {
+  std::lock_guard<std::mutex> g(handoff_mu_);
+  PushState &p = push_states_[owner];
+  p.key_ = BlobKey(e.tag_, e.name_);
+  p.step_ = step;
+  p.at_ = SteadyNow();
+  p.waits_ = true;
+}
+
+void Runtime::NotePushed(clio::run::u32 owner, clio::run::u32 rc) {
+  std::lock_guard<std::mutex> g(handoff_mu_);
+  PushState &p = push_states_[owner];
+  p.rc_ = rc;
+  p.waits_ = false;
+}
+
+void Runtime::LogNotPushed(clio::run::u32 owner) {
+  if (!LogAwayNow(&not_pushed_logged_ms_)) return;
+  PushState p;
+  {
+    std::lock_guard<std::mutex> g(handoff_mu_);
+    p = push_states_[owner];
+  }
+  HLOG(kWarning, "replication: could not hand {} back to container {} yet "
+       "(step: {}, rc {}); it is tried again", p.key_, owner, p.step_, p.rc_);
+}
+
+std::string Runtime::WhatIsNotHandedBack() {
+  const SteadyNs now = SteadyNow();
+  std::string s;
+  std::lock_guard<std::mutex> g(handoff_mu_);
+  for (const auto &o : handoff_) {
+    if (o.second.empty()) continue;
+    const std::string c = std::to_string(o.first);
+    s += ", \"holds_for_" + c + "\": " + std::to_string(o.second.size());
+    s += ", \"first_for_" + c + "\": \"" + o.second.begin()->first + "\"";
+    s += ", \"first_age_ms_" + c + "\": " +
+         std::to_string((now - o.second.begin()->second.at_) / 1000000);
+    s += ", \"passes_" + c + "\": " + std::to_string(pushing_.count(o.first));
+    auto it = push_states_.find(o.first);
+    if (it == push_states_.end()) continue;
+    const PushState &p = it->second;
+    s += ", \"push_" + c + "\": \"" + p.key_ + " " + p.step_ +
+         (p.waits_ ? " waits" : " rc " + std::to_string(p.rc_)) + " " +
+         std::to_string((now - p.at_) / 1000000) + " ms ago\"";
+  }
+  return s;
+}
+
 clio::run::TaskResume Runtime::PushOne(HandoffEntry e, clio::run::u32 owner,
                                        bool *ok) {
   CLIO_TASK_BODY_BEGIN
@@ -1142,7 +1299,9 @@ clio::run::TaskResume Runtime::PushOne(HandoffEntry e, clio::run::u32 owner,
   // current one, and nothing more of this copy may land.
   if (e.deleted_) {
     auto d = SendPush(e, owner, HandoffPushTask::kDelete);
+    NotePush(owner, e, "delete");
     CLIO_CO_AWAIT(d);
+    NotePushed(owner, d->GetReturnCode());
     *ok = d->GetReturnCode() == 0 || d->GetReturnCode() == kHandoffStaleRc;
     CLIO_CO_RETURN;
   }
@@ -1151,9 +1310,14 @@ clio::run::TaskResume Runtime::PushOne(HandoffEntry e, clio::run::u32 owner,
   // back to the durable replica (the raw read handed back zeros).
   auto sz = Self()->AsyncGetBlobSize(e.tag_, e.name_,
                                      clio::run::PoolQuery::Local(), 0);
+  NotePush(owner, e, "size");
   CLIO_CO_AWAIT(sz);
-  if (sz->GetReturnCode() != 0) {  // deleted again since: nothing to send
-    *ok = true;
+  NotePushed(owner, sz->GetReturnCode());
+  if (sz->GetReturnCode() != 0) {
+    // Deleted again since, alone or with its whole tag (#1766). Kept, such a
+    // change would be owed for ever, and the owner would never bring its
+    // copies up to date.
+    *ok = clio::cte::core::IsBlobAbsentRc(sz->GetReturnCode());
     CLIO_CO_RETURN;
   }
   const clio::run::u64 size = sz->size_;
@@ -1164,11 +1328,15 @@ clio::run::TaskResume Runtime::PushOne(HandoffEntry e, clio::run::u32 owner,
     ctp::ipc::ShmPtr<> ptr = buf.shm_.template Cast<void>();
     auto g = Self()->AsyncGetBlob(e.tag_, e.name_, off, len, 0u, ptr,
                                   clio::run::PoolQuery::Local());
+    NotePush(owner, e, "read");
     CLIO_CO_AWAIT(g);
+    NotePushed(owner, g->GetReturnCode());
     bool good = g->GetReturnCode() == 0;
     if (good) {
       auto p = SendPush(e, owner, HandoffPushTask::kWrite, off, len, ptr);
+      NotePush(owner, e, "write");
       CLIO_CO_AWAIT(p);
+      NotePushed(owner, p->GetReturnCode());
       if (p->GetReturnCode() == kHandoffStaleRc) {
         CLIO_IPC->FreeBuffer(buf);
         *ok = true;
@@ -1185,12 +1353,16 @@ clio::run::TaskResume Runtime::PushOne(HandoffEntry e, clio::run::u32 owner,
     // Leave the entry for the next pass, which sends the finished state.
     auto sz2 = Self()->AsyncGetBlobSize(e.tag_, e.name_,
                                         clio::run::PoolQuery::Local(), 0);
+    NotePush(owner, e, "size again");
     CLIO_CO_AWAIT(sz2);
+    NotePushed(owner, sz2->GetReturnCode());
     if (sz2->GetReturnCode() != 0 || sz2->size_ != size) CLIO_CO_RETURN;
   }
   // The owner's stale copy may be longer.
   auto t = SendPush(e, owner, HandoffPushTask::kTruncate, 0, size);
+  NotePush(owner, e, "truncate");
   CLIO_CO_AWAIT(t);
+  NotePushed(owner, t->GetReturnCode());
   *ok = t->GetReturnCode() == 0 || t->GetReturnCode() == kHandoffStaleRc;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1245,7 +1417,10 @@ clio::run::TaskResume Runtime::PushHandoff(clio::run::u32 owner,
   for (const auto &w : work) {
     bool ok = false;
     CLIO_CO_AWAIT(PushOne(w.second, owner, &ok));
-    if (!ok) continue;  // retried by the next sweep
+    if (!ok) {  // retried by the next sweep
+      LogNotPushed(owner);
+      continue;
+    }
     ++*pushed;
     std::lock_guard<std::mutex> g(handoff_mu_);
     auto it = handoff_.find(owner);
@@ -1256,7 +1431,10 @@ clio::run::TaskResume Runtime::PushHandoff(clio::run::u32 owner,
       LogHandoff(kHandoffDone, owner, w.second);
       it->second.erase(e);
     }
-    if (it->second.empty()) handoff_.erase(it);
+    if (it->second.empty()) {
+      handoff_.erase(it);
+      marks_dirty_.store(true);
+    }
   }
   {
     std::lock_guard<std::mutex> g(handoff_mu_);
@@ -1294,6 +1472,13 @@ clio::run::TaskResume Runtime::HandoffPull(
     clio::run::shared_ptr<HandoffPullTask> &task) {
   CLIO_TASK_BODY_BEGIN
   if (task->list_only_ != 0) {
+    // The owner may rely on this answer to vouch for others' changes.
+    bool marked = false;
+    CLIO_CO_AWAIT(MarkOn(task->owner_, &marked));
+    if (!marked) {
+      task->SetReturnCode(kHandoffBusyRc);
+      CLIO_CO_RETURN;
+    }
     task->owed_ =
         clio::run::priv::string(CTP_MALLOC, ListOwedTo(task->owner_));
     task->return_code_ = 0;
@@ -1359,9 +1544,13 @@ clio::run::TaskResume Runtime::HandoffSweep(
   CLIO_TASK_BODY_BEGIN
   DropForLateHandbacks();
   SettlePendingPulls();
-  NoteStandIns();
+  SweepStep("marks");
+  CLIO_CO_AWAIT(StepMarks());
+  SweepStep("store ids");
   CLIO_CO_AWAIT(StepStoreIds());
+  SweepStep("peer stores");
   CLIO_CO_AWAIT(StepPeerStores());
+  SweepStep("lists");
   {
     std::lock_guard<std::mutex> g(owed_->mu_);
     StepOwedLocked();
@@ -1371,6 +1560,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
     std::lock_guard<std::mutex> g(handoff_mu_);
     for (const auto &kv : handoff_) owners.push_back(kv.first);
   }
+  SweepStep("hand back");
   for (clio::run::u32 owner : owners) {
     if (!ContainerAlive(owner)) continue;
     clio::run::u32 pushed = 0;
@@ -1380,6 +1570,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
            pushed, owner);
     }
   }
+  SweepStep("catch up");
   {
     // Copy holders that missed mirrors while down, now back: re-copy those
     // blobs from this owner's primary -- once every stand-in's change has
@@ -1391,6 +1582,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
     }
     for (const auto &work : todo) CLIO_CO_AWAIT(CatchUpHolder(work));
   }
+  SweepStep("idle");
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

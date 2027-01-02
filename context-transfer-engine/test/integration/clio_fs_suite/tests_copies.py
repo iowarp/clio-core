@@ -6,7 +6,7 @@ import time
 from cluster import sh
 from placement import MiB, page_owner
 from suite import test
-from tests_fault import inode_home
+from tests_fault import _refuse_start, inode_home
 from tests_replcache import _ino, _start_node, _stop_node
 
 
@@ -104,6 +104,7 @@ def _second_copy(ctx, link, empty=False, restart=False):
     _start_node(ctx, holder)
   time.sleep(60)
   where = {p: (_ino(ctx, 0, p), inode_home(ctx, 0, p)) for _, p, _ in files}
+  ctx.note(f'copy lists before the owner dies: {cl.copy_lists(ctx.hosts[0])}')
   _stop_node(ctx, owner)
   if empty:
     cl.wipe(oh)
@@ -173,7 +174,10 @@ def _files_of(ctx, home, want):
 def t_standin_change_survives(ctx):
   """The copies' node misses a change, stands in for the owner, changes the
   same files itself and restarts. When the owner is back it knows what that
-  node missed, and must not put its older records over the newer ones."""
+  node missed, and must not put its older records over the newer ones. Since
+  #1691 that node refuses such changes, as it knows that its copies are old, and
+  may have no mount before the owner is back. Then nobody may see the files as
+  they were before the change it missed."""
   owner, holder = 1, 2
   files = _files_of(ctx, owner, 12)
   _stop_node(ctx, holder)
@@ -181,22 +185,28 @@ def t_standin_change_survives(ctx):
   for p in files:
     ctx.ok(0, 'chmod', path=p, mode=0o640, timeout=110)
   _stop_node(ctx, owner)
-  _start_node(ctx, holder)
+  _refuse_start(ctx, holder, timeout=60)
   time.sleep(30)
   acked = [p for p in files[:8] if ctx.call(0, 'chmod', path=p, mode=0o600,
                                             timeout=110).get('ok')]
   _stop_node(ctx, holder)
-  _start_node(ctx, holder)
+  up = _refuse_start(ctx, holder, timeout=60)
   time.sleep(10)
   _start_node(ctx, owner)
+  if not up:
+    ctx.check(ctx.cl.mount(ctx.hosts[holder], timeout=300) is True,
+              f'node{holder}: no mount with every node up')
+    ctx.cl.agents.pop(ctx.hosts[holder], None)
   time.sleep(60)  # the owner sends what was missed; nobody looks at the files
   got = _modes(ctx, files)
   bad = [(p.rsplit('/', 2)[1], got[p]) for p in acked if got[p] != ['0o600']]
   ctx.metrics.update({'acked_by_standin': len(acked), 'lost': len(bad),
                       'untouched_by_standin': sorted(
                           {str(got[p]) for p in files[8:]})})
-  ctx.check(acked, 'the stand-in accepted no change')
   ctx.check(not bad, f'changes the stand-in acknowledged are gone: {bad[:4]}')
+  old = [(p.rsplit('/', 2)[1], got[p]) for p in files
+         if p not in acked and '0o644' in got[p]]
+  ctx.check(not old, f'the change before the stand-in is gone: {old[:4]}')
 
 
 @test('changed_on_both_sides', 'fault', min_nodes=4, redeploy_after=True,

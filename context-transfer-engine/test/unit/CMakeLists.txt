@@ -1210,6 +1210,41 @@ set_tests_properties(cte_missed_list PROPERTIES
 add_executable(cte_blob_op cte_blob_op.cc)
 target_link_libraries(cte_blob_op clio::cte::core_client clio::run::cxx)
 
+# Three nodes on this host, one of which dies and comes back (#1801, #1691).
+# POSIX only: it kills daemons and has them reuse their ports at once.
+if(NOT WIN32)
+  add_executable(test_replication_nodes test_replication_nodes.cc)
+  target_include_directories(test_replication_nodes PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test
+  )
+  target_link_libraries(test_replication_nodes
+      clio::cte::core_client
+      clio::run::cxx
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT}
+  )
+  target_compile_definitions(test_replication_nodes PRIVATE
+      CLIO_RUN_EXE="$<TARGET_FILE:clio_run>"
+      CTE_BLOB_OP_EXE="$<TARGET_FILE:cte_blob_op>")
+  add_dependencies(test_replication_nodes
+      clio_run cte_blob_op clio_cte_core_runtime clio_cte_replication_runtime)
+  set(_repl_nodes_env
+      "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
+  if(APPLE)
+    # As in context-runtime/test/unit/cli: clients need the unix socket there.
+    string(APPEND _repl_nodes_env ";CLIO_IPC_MODE=ipc")
+  endif()
+  foreach(_case stand_in give_up old_copies)
+    add_test(NAME cte_replication_nodes_${_case}
+        COMMAND test_replication_nodes "[${_case}]")
+    set_tests_properties(cte_replication_nodes_${_case} PROPERTIES
+        TIMEOUT 600
+        RESOURCE_LOCK "clio_runtime"
+        LABELS "unit;replication;cte;msan_skip"
+        ENVIRONMENT "${_repl_nodes_env}")
+  endforeach()
+endif()
+
 # First tasks of a container arriving at once (one shared client), and tasks
 # for a pool this node does not have (failed, not dropped; force_net only: a
 # single node otherwise never reaches the send path).

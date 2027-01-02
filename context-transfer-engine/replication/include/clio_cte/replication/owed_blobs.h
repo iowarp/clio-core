@@ -62,10 +62,25 @@ struct OwedList {
     bool meta_ = false;  ///< the filesystem's own metadata: never held for
   };
   std::unordered_map<std::string, Blob> blobs_;
-  /** Containers seen standing in for the owner during its last absence. */
-  std::set<clio::run::u32> stood_in_;
   /** The sender holds the owner dead now, so it may still take changes. */
   bool holds_dead_ = false;
+  /** A note on this node's disk: `holder_` changed blobs while the owner was
+   *  away, and the owner has not taken all of them over yet (#1801). Or, with
+   *  kOldCopies for a store: `holder_` changed its own blobs, and the copies
+   *  of them on the node the mark is about missed that (#1691). */
+  struct Mark {
+    static constexpr clio::run::u64 kOldCopies = 0;  ///< never a store's id
+    clio::run::u32 holder_ = 0;
+    clio::run::u64 store_ = 0;  ///< store the holder keeps the changes in
+    ChangeId token_;            ///< which mark it is: a later one stays
+    /** @return whether it is about copies, not about changes to hand back */
+    bool OldCopies() const { return store_ == kOldCopies; }
+  };
+  std::vector<Mark> marks_;
+  clio::run::u64 store_ = 0;  ///< the sender's own store
+  /** The sender would know of every mark that was left with it: it has not
+   *  lost its store since, or all others have left theirs again. */
+  bool vouches_ = false;
 
   /** @return the wire form (HandoffPullTask::owed_) */
   std::string Encode() const;
@@ -143,34 +158,66 @@ class OwedBlobs {
   }
   /** @return whether any peer may still owe something */
   bool Unsettled() const { return !unsettled_.empty() || !voided_.empty(); }
+  /** What the answers of the other containers allow. */
+  enum class Lists {
+    kIn,      ///< every change made in the owner's absence is known
+    kWait,    ///< a container that is up has not answered yet
+    kRefuse,  ///< changes may exist that nobody up knows of
+  };
   /**
-   * Whether every list that matters is in. A peer that is down counts only
-   * if another peer saw it stand in: one that was already down when this
-   * node dropped out cannot have changed anything (#1564).
+   * Whether the owner knows what was changed in its absence (#1801). One
+   * container may be missing if every other one answered and would know of a
+   * mark that names it, and none does: a stand-in confirms no change before
+   * such a mark is on another node's disk.
    * @param alive tells whether a container's node is alive
-   * @param missing receives the peers still waited for
+   * @param marked stand-ins confirm nothing without a mark
+   * @param accepted containers whose changes an operator gave up waiting for
+   * @param missing receives the containers waited for
    */
   template <typename AliveT>
-  bool ListsIn(const AliveT &alive,
-               std::vector<clio::run::u32> *missing) const {
+  Lists Known(const AliveT &alive, bool marked,
+              const std::set<clio::run::u32> &accepted,
+              std::set<clio::run::u32> *missing) const {
     missing->clear();
-    bool any = false;
-    for (const auto &p : peers_) any = any || p.second.answered_;
+    bool vouched = marked && peers_.size() > 1, asking = false;
+    std::set<clio::run::u32> named, lost;
     for (const auto &p : peers_) {
-      if (p.second.answered_ || p.second.given_up_) continue;
-      if (any && !alive(p.first) && stood_in_.count(p.first) == 0) continue;
-      missing->push_back(p.first);
+      if (!p.second.answered_) {
+        if (accepted.count(p.first) == 0) missing->insert(p.first);
+        continue;
+      }
+      vouched = vouched && p.second.list_.vouches_;
+      for (const OwedList::Mark &m : p.second.list_.marks_) {
+        if (m.OldCopies()) continue;  // not about the owner's own blobs
+        named.insert(m.holder_);
+        auto h = peers_.find(m.holder_);
+        if (h != peers_.end() && h->second.answered_ &&
+            h->second.list_.store_ != m.store_ &&
+            accepted.count(m.holder_) == 0) {
+          lost.insert(m.holder_);  // its disk is gone, the changes with it
+        }
+      }
     }
-    return missing->empty();
+    if (missing->size() == 1 && vouched &&
+        named.count(*missing->begin()) == 0) {
+      missing->clear();
+    }
+    for (clio::run::u32 c : *missing) asking = asking || alive(c);
+    missing->insert(lost.begin(), lost.end());
+    if (missing->empty()) return Lists::kIn;
+    return asking && lost.empty() ? Lists::kWait : Lists::kRefuse;
   }
-  /** Stop waiting for a peer's list in this round. */
-  void GiveUp(clio::run::u32 peer) {
-    peers_[peer].given_up_ = true;
-    unsettled_.insert(peer);
+  /** @return what `peer` answered in this round, or null */
+  const OwedList *AnswerOf(clio::run::u32 peer) const {
+    auto p = peers_.find(peer);
+    return p == peers_.end() || !p->second.answered_ ? nullptr
+                                                     : &p->second.list_;
   }
+  /** @return the marks the last answers named */
+  std::vector<OwedList::Mark> NamedMarks() const;
   /**
    * @param key blob key
-   * @param lists_in ListsIn()'s answer
+   * @param lists_in whether Known() said kIn
    * @param alive tells whether a container's node is alive
    */
   template <typename AliveT>
@@ -230,7 +277,7 @@ class OwedBlobs {
    * hand-back: the truncate that ends it could cut the new bytes.
    * @param key blob key
    * @param deleting a delete: only a push being applied is in its way
-   * @param lists_in ListsIn()'s answer
+   * @param lists_in whether Known() said kIn
    * @param alive tells whether a container's node is alive
    */
   template <typename AliveT>
@@ -317,7 +364,6 @@ class OwedBlobs {
  private:
   struct Peer {
     bool answered_ = false;
-    bool given_up_ = false;
     OwedList list_;
   };
   /** One change in a peer's last list, and when it was made. */
@@ -346,7 +392,6 @@ class OwedBlobs {
   std::map<clio::run::u32, Peer> peers_;
   std::map<clio::run::u32, SeenList> seen_;  ///< kept between rounds
   std::set<clio::run::u32> unsettled_;
-  std::set<clio::run::u32> stood_in_;
   std::unordered_map<std::string, Mark> marks_;
   std::unordered_map<ChangeId, Voided, ChangeIdHash> voided_;
   /** Hand-backs applied since the round before this one began: when they were

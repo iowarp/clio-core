@@ -691,6 +691,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
   auto wait_t0 = std::chrono::steady_clock::now();
   HomeMovedWait moved;
   double next_report_s = kSlowBlockOpS;
+  int moves = 0;  // times the home moved while it was asked
   DropBlocksIfHeldDead();
   for (int attempt = 0;; ++attempt) {
     const TableBlockKey key{dir, k};
@@ -748,6 +749,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
     int lrc = 0;
     CLIO_CO_AWAIT(ReadClaimedBlock(key, home, slot, lrc));
     InstallLoadedBlock(key, slot, lrc, &out);
+    if (lrc == 0 && out == nullptr) continue;  // outdated on arrival: again
     if (lrc == kFsRedirect && moved.AskAgain("directory", dir)) {
       // The home and this node disagree about membership: each node notices
       // a returned one by its own probe, seconds apart (#1683).
@@ -755,10 +757,16 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
                                                   : kHomeMovedPollUs));
       continue;
     }
-    if (!mine && lrc == EIO && BlockHome(dir, k) != home && attempt < 3) {
+    if ((lrc == EIO || (mine && lrc == EHOSTDOWN)) &&
+        BlockHome(dir, k) != home && ++moves <= 3) {
       // The home died while it was asked, and failover has since moved the
       // block to its successor, which holds its replica: ask there instead
-      // of failing a lookup the cluster can still answer.
+      // of failing a lookup the cluster can still answer. Or this node stood
+      // in for the home and lost that right while it read the block, since
+      // other nodes hear the home again: ask the home (#1839). That one gets
+      // the whole wait: what the last one used up says nothing about it.
+      wait_t0 = std::chrono::steady_clock::now();
+      next_report_s = kSlowBlockOpS;
       continue;
     }
     if (!mine && lrc == EIO &&
@@ -936,16 +944,19 @@ void Runtime::InstallLoadedBlock(const TableBlockKey &key,
   std::lock_guard<std::mutex> g(ns_mu_);
   loading_.erase(key);
   auto ev = early_.find(key);
-  if (lrc == 0) {
-    if (ev != early_.end()) {
-      // Pushes that arrived while the copy was in flight.
-      for (const TableDelta &x : ev->second) {
-        if (x.kind_ == TableDeltaKind::kOps &&
-            x.new_version_ > slot->blk_.version_) {
-          ApplyTableOps(&slot->blk_, x);
-        }
+  bool current = true;
+  if (lrc == 0 && ev != early_.end()) {
+    // Pushes that arrived while the copy was in flight.
+    for (const TableDelta &x : ev->second) {
+      if (!slot->home_) {
+        current = current && ApplyEarlyDelta(&slot->blk_, x);
+      } else if (x.kind_ == TableDeltaKind::kOps &&
+                 x.new_version_ > slot->blk_.version_) {
+        ApplyTableOps(&slot->blk_, x);
       }
     }
+  }
+  if (lrc == 0 && current) {
     slot->last_use_ms_ = SteadyMs();
     blocks_[key] = slot;
     *out = slot;
@@ -978,6 +989,7 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   BlockLogInfo log;
   // From before the read: a peer lost during it makes the copy stale.
   slot->peer_loss_ = PeerLossStamp();
+  CLIO_CO_AWAIT(TestHoldStandIn("load", NaturalBlockOwner(dir, k)));
   const clio::run::u64 hl_t0 = SteadyMs();
   CLIO_CO_AWAIT(ReadBlockBlob(dir, k, &slot->blk_, lrc, &log));
   if (SteadyMs() - hl_t0 >= 2000) {
@@ -2355,6 +2367,11 @@ clio::run::TaskResume Runtime::RowMutation(clio::run::u32 op,
     }
   }
   CLIO_CO_AWAIT(RowMutationBody(op, req, resp));
+  if (create_open && resp.rc_ == EIO) {
+    HLOG(kWarning, "filesystem: naming new inode {} in directory {} block {} "
+         "fails (the block's home is container {})", req.id_, req.dir_id_,
+         req.block_, NaturalBlockOwner(req.dir_id_, req.block_));
+  }
   while (create_open && CreateHeld("named")) {
     CLIO_CO_AWAIT(clio::run::yield(50000.0));
   }

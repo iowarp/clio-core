@@ -980,7 +980,7 @@ def t_owner_logs_when_needed(ctx):
     time.sleep(10)
     ctx.ok(0, 'write_file', path=path, size=size, seed=seed, fsync=True,
            timeout=600)
-    _, out = sh(vh, f'cat {cl.local_root}/data/cte_handoff_log.*.owner '
+    _, out = sh(vh, f'cat {cl.handoff_log()}.*.owner '
                     f'| wc -c')
     return int(out.strip())
   ctx.metrics['healthy_bytes'] = log_size(71)

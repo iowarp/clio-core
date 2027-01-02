@@ -34,6 +34,34 @@ namespace clio::cte::replication {
 /** The core's answer for a blob it does not have. */
 inline constexpr clio::run::u32 kBlobNotFoundRc = 1;
 
+/** Marks a stand-in left on other nodes (#1801). Shared, so that an operation
+ *  still running when its container goes away can end its hold. */
+struct MarkState {
+  struct Placed {
+    clio::run::u64 epoch_ = 0;  ///< membership epoch + 1 it is good for
+    int users_ = 0;             ///< changes running under it
+    bool busy_ = false;         ///< being placed now
+  };
+  std::mutex mu_;
+  std::map<clio::run::u32, Placed> placed_;  ///< by owner; mu_
+};
+
+/** One change's use of a mark: until it ends, the mark stays. */
+class MarkHold {
+ public:
+  MarkHold() = default;
+  MarkHold(const MarkHold &) = delete;
+  MarkHold &operator=(const MarkHold &) = delete;
+  ~MarkHold();
+  /** @param state the marks (mu_ held)  @param owner whose blobs change */
+  void Take(const std::shared_ptr<MarkState> &state, clio::run::u32 owner);
+  bool Taken() const { return state_ != nullptr; }
+
+ private:
+  std::shared_ptr<MarkState> state_;
+  clio::run::u32 owner_ = 0;
+};
+
 /**
  * Replication chimod runtime (issue #886). The CTE core stores replicas and
  * addresses them (Context::replica_); this module owns ALL replica policy —
@@ -382,6 +410,14 @@ class Runtime : public clio::cte::core::CoreInterposer {
 
   /** @return the sizes of the lists about copies, as JSON */
   std::string CopyLists();
+  /** @return JSON members for CopyLists(): what the sweep is doing, and what
+   *  keeps it from sending the copies what they missed */
+  std::string WhyNotCaughtUp();
+  /** @return JSON members for CopyLists(): per peer, the last question what it
+   *  owes this node, and its answer */
+  std::string WhatPeersOwe();
+  /** Note what the sweep does from now on. @param step a string literal */
+  void SweepStep(const char *step);
 
   /** Delete `holder`'s copy of a blob this owner no longer has.
    *  @param tag the blob's tag
@@ -523,6 +559,16 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Owners a PushHandoff is running for (handoff_mu_): the sweep and an
    *  owner's pull must not push the same blobs at once. */
   std::unordered_set<clio::run::u32> pushing_;
+  /** The last step of handing a blob back to an owner. */
+  struct PushState {
+    std::string key_;         ///< BlobKey
+    const char *step_ = "";   ///< a string literal
+    SteadyNs at_ = 0;         ///< when it began
+    bool waits_ = false;      ///< not answered yet
+    clio::run::u32 rc_ = 0;   ///< the answer
+  };
+  std::unordered_map<clio::run::u32, PushState> push_states_;  ///< handoff_mu_
+  std::atomic<clio::run::u64> not_pushed_logged_ms_{0};
   /** Blobs whose copy on a holder container missed a change (the holder was
    *  down or the operation failed). HandoffSweep brings the holder up to date
    *  once it is alive; until then nothing is fetched from its copy. */
@@ -931,24 +977,19 @@ class Runtime : public clio::cte::core::CoreInterposer {
     clio::run::Future<HandoffPullTask> fut_;
     SteadyNs sent_at_ = 0;
     OwedBlobs::Clock::time_point next_{};
+    clio::run::u32 last_rc_ = 0;  ///< of the last answer
   };
   std::shared_ptr<OwedState> owed_ = std::make_shared<OwedState>();
   std::unordered_map<clio::run::u32, OwedAsk> owed_asks_;  ///< owed_->mu_
   bool owed_lists_in_ = true;                           ///< owed_->mu_
   /** RejoinNoticeSeq() everything has been handed back for. */
   std::atomic<clio::run::u64> owed_done_seq_{0};
-  /** Owners seen dead by the last sweep, and who stood in for each during
-   *  its last absence (handoff_mu_). */
-  std::unordered_set<clio::run::u32> absent_;
-  std::unordered_map<clio::run::u32, std::set<clio::run::u32>> stood_in_;
   /** @return whether a rejoin is being settled. All an operation pays when
    *  none is: two loads and a compare. */
   bool OwedRound() const {
     return CLIO_IPC->RejoinNoticeSeq() !=
            owed_done_seq_.load(std::memory_order_acquire);
   }
-  /** Record who stands in for each dead owner (every sweep). */
-  void NoteStandIns();
   /** @return OwedList::Encode of what this container owes `owner` */
   std::string ListOwedTo(clio::run::u32 owner);
   /** Ask peers and take in answers, without waiting (owed_->mu_ held). */
@@ -975,20 +1016,185 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param hold armed if the operation goes ahead because it replaces the
    *        blob: call Succeed() on it once it has. May be null if
    *        !op.replace_ && !op.whole_.
-   * @param lost set true when the newer copy cannot be had now: fail with
-   *        EIO. Not remembered, so the next operation tries again.
+   * @param rc 0, or what to fail with: the newer copy cannot be had now.
+   *        Not remembered, so the next operation tries again.
    */
   clio::run::TaskResume AwaitOwed(TagId tag, std::string name, OwedOp op,
-                                  OwedHold *hold, bool *lost);
+                                  OwedHold *hold, clio::run::u32 *rc);
   /**
    * AwaitOwed for a write, which need not wait if it replaces the blob.
    * @param task the write
    * @param hold as AwaitOwed
-   * @param lost as AwaitOwed
+   * @param rc as AwaitOwed
    */
   clio::run::TaskResume AwaitOwedPut(
       clio::run::shared_ptr<clio::cte::core::PutBlobTask> task, OwedHold *hold,
-      bool *lost);
+      clio::run::u32 *rc);
+
+  // ---- Refusing what may be old (#1801, replication_refuse.cc) ----
+  /** Changes of another container's that did not fit when it returned, after
+   *  an operator had given them up. Never deleted here. */
+  static constexpr const char *kGiveUpQuery = "give_up_changes ";
+  static inline const TagId kKeptTag{0x5FFFFFFFu, 4u};
+  /** This owner refuses its blobs: it can't know what it missed. */
+  std::atomic<bool> refusing_{false};
+  std::set<clio::run::u32> missing_;     ///< because of these (owed_->mu_)
+  std::set<clio::run::u32> accepted_;    ///< given up by an operator (same)
+  std::set<clio::run::u32> vouch_left_;  ///< still to ask for marks (same)
+  bool notes_dirty_ = false;             ///< StepNotes has work (same)
+  OwedBlobs::Clock::time_point refuse_logged_{};  ///< owed_->mu_
+  std::atomic<bool> vouches_{false};     ///< see OwedList::vouches_
+  /** Marks kept here: owner -> (holder, its store) -> mark. A holder that
+   *  returns with another store has lost what the older mark is about, so that
+   *  one stays until the owner says otherwise (kForget). */
+  using MarkKey = std::pair<clio::run::u32, clio::run::u64>;
+  std::map<clio::run::u32, std::map<MarkKey, OwedList::Mark>> marks_;
+  /** Per owner, its latest word that its copies here miss nothing. */
+  std::map<clio::run::u32, ChangeId> copies_current_;  ///< marks_mu_
+  /** Marks about this container to be forgotten everywhere (owed_->mu_). */
+  std::set<MarkKey> forget_;
+  std::set<clio::run::u32> marks_unwritten_;  ///< owners; marks_mu_
+  bool marks_writing_ = false;                ///< marks_mu_
+  std::mutex marks_mu_;
+  /** Marks this container left elsewhere. */
+  std::shared_ptr<MarkState> placed_ = std::make_shared<MarkState>();
+  /** The same for marks that say a node's copies are old, by that node. */
+  std::shared_ptr<MarkState> placed_copies_ = std::make_shared<MarkState>();
+  std::atomic<bool> marks_dirty_{true};  ///< some may not be needed any more
+  clio::run::u64 kept_epoch_ = 0;        ///< only the sweep uses it
+  std::atomic<clio::run::u64> no_mark_logged_ms_{0};
+  /** @return whether a stand-in needs a mark before it changes anything. With
+   *  two nodes there is never a third to take one. */
+  bool MarksNeeded() const {
+    return config_.stand_in_needs_mark_ && NumContainers() > 2;
+  }
+  /** Read one of this node's own notes.
+   *  @param key its key
+   *  @param value receives it; empty if there is none
+   *  @param rc 0 or the core's error */
+  clio::run::TaskResume ReadNote(std::string key, std::string *value,
+                                 clio::run::u32 *rc);
+  /** Write one, or delete it if `value` is empty, and sync it to disk. */
+  clio::run::TaskResume WriteNote(std::string key, std::string value,
+                                  clio::run::u32 *rc);
+  /** At the start: read the notes. A restarted owner begins to ask what it
+   *  missed. @param rc 0 or why this node must not start */
+  clio::run::TaskResume OpenMarks(clio::run::u32 *rc);
+  /** @return what names the store this container's hand-back list is kept in.
+   *  Without a log the list is lost in a restart, so each start counts as
+   *  another store. */
+  clio::run::u64 MarkStore();
+  /** @return a new id for a change or a mark */
+  ChangeId NextChangeId();
+  /** @return the owners this container still has changes for */
+  std::set<clio::run::u32> OwnersOwed();
+  /**
+   * Before a change for a dead owner: another node must have noted on disk
+   * that this one changes its blobs. One message per node that went or came.
+   * @param owner the dead owner
+   * @param hold keeps the mark until the change is in the hand-back list
+   * @param ok false if no node could note it, and that is required
+   * @param copies the change is to an own blob instead, and `owner` holds a
+   *        copy that missed it (MarkMissedCopies)
+   */
+  clio::run::TaskResume EnsureMark(clio::run::u32 owner, MarkHold *hold,
+                                   bool *ok, bool copies = false);
+  /** Log that no other node could note a change (see EnsureMark). */
+  void LogNoMark(clio::run::u32 owner, bool ok, bool copies);
+  /** Send a mark operation about this container's changes.
+   *  @param copies it is about old copies */
+  clio::run::Future<StandInMarkTask> SendMark(
+      StandInMarkTask::Op op, clio::run::u32 to, const ChangeId &token,
+      const std::set<clio::run::u32> &owners, bool copies);
+  /** @return the containers that marks of this one are needed about: owners
+   *  it has changes for, or holders of copies that missed changes */
+  std::set<clio::run::u32> MarkedBy(bool copies) {
+    return copies ? missed_.Holders() : OwnersOwed();
+  }
+  /** Tell the other nodes which marks of this container still count.
+   *  @param copies which kind  @param all set to false if one missed it */
+  clio::run::TaskResume KeepMarks(bool copies, bool *all);
+
+  // ---- Copies that missed changes (#1691, replication_old_copies.cc) ----
+  /** Owners whose blobs are old here, as far as known. */
+  std::atomic<size_t> old_copies_{0};
+  std::atomic<clio::run::u64> old_copies_logged_ms_{0};
+  /**
+   * After a change of an own blob or tag xattr, before it is confirmed: a
+   * node whose copy missed it must find a mark that says so when it returns,
+   * even if this node is down then.
+   * @param task the change; fails if no node can keep a needed mark
+   */
+  clio::run::TaskResume MarkMissedCopies(
+      clio::run::shared_ptr<clio::run::Task> task);
+  /** Take over what a peer's answer says about this node's copies. */
+  void AdoptOldCopies(const OwedList &list);
+  /** Recount old_copies_ (marks_mu_ held). */
+  void CountOldCopiesLocked();
+  /** @return whether the copies of `owner`'s blobs here may be old */
+  bool OldCopiesOf(clio::run::u32 owner);
+  /** @param owner whose place this node was asked to take; it need not know
+   *  yet that the owner is down
+   *  @return whether it must refuse: its copies of the blobs may be old, and
+   *  no operator has accepted them */
+  bool RefuseOldCopy(clio::run::u32 owner);
+  /** RefuseOldCopy for any owner this node may be standing in for. */
+  bool RefuseAnyOldCopy();
+  /** Leave the marks of all changes held here on `peer`, which asks. */
+  clio::run::TaskResume MarkOn(clio::run::u32 peer, bool *ok);
+  /** Sweep: renew marks when nodes went or came, withdraw what is settled,
+   *  store notes. */
+  clio::run::TaskResume StepMarks();
+  /** A container whose changes were given up is back and has nothing left to
+   *  hand over: it is asked and waited for again (owed_->mu_ held). */
+  void SettleAcceptedLocked(clio::run::u32 peer, const OwedList &list);
+  /** Tell the others which marks about this container are settled. */
+  clio::run::TaskResume StepForget();
+  /** Store accepted_ and vouches_ if they changed. */
+  clio::run::TaskResume StepNotes();
+  /** @return the marks kept here about `owner` */
+  std::vector<OwedList::Mark> MarksAbout(clio::run::u32 owner);
+  /** Apply a mark operation to one owner's marks (marks_mu_ held).
+   *  @param named the operation names the owner
+   *  @return whether anything changed */
+  bool ChangeMarkLocked(const StandInMarkTask &task, clio::run::u32 owner,
+                        bool named);
+  clio::run::TaskResume StandInMark(clio::run::shared_ptr<StandInMarkTask> &task);
+  /** An operator gives up what a container changed while this node was away
+   *  (`clio-run pool give-up`).
+   *  @param container the container  @param answer receives what was done */
+  clio::run::TaskResume AcceptMissing(std::string container,
+                                      std::string *answer);
+  /** A peer has answered (owed_->mu_ held). */
+  void NoteAnswerLocked(clio::run::u32 peer, const OwedList &list);
+  /** Decide whether this owner knows what it missed, or refuses its blobs
+   *  (owed_->mu_ held; a round is open). */
+  void StepRefuseLocked(OwedBlobs::Clock::time_point now);
+  /** Wait until this node knows what it missed. Bounded once per absence.
+   *  @param ok false if it refuses */
+  clio::run::TaskResume AwaitKnown(bool *ok);
+  /** AwaitKnown for one blob, except where this node surely has the current
+   *  copy. Not for what an owner does to its copies here. */
+  clio::run::TaskResume AwaitMayServe(TagId tag, std::string name, bool *ok);
+  /** Whether this node may change a dead owner's blob now.
+   *  @param hold see EnsureMark
+   *  @param rc 0, or what to fail with */
+  clio::run::TaskResume MayStandIn(clio::run::u32 owner, TagId tag,
+                                   std::string name, MarkHold *hold,
+                                   clio::run::u32 *rc);
+  /** MayStandIn if the blob belongs to a dead node this one stands in for.
+   *  Does nothing for an own blob, or a copy a live owner changes here. */
+  clio::run::TaskResume MayChangeForeign(TagId tag, std::string name,
+                                         MarkHold *hold, clio::run::u32 *rc);
+  /** MayStandIn for a batch held for dead owners.
+   *  @param holds receives one hold per record */
+  clio::run::TaskResume MayStandInBatch(
+      const clio::cte::core::MultiPutBatchView &batch,
+      std::unique_ptr<MarkHold[]> *holds, clio::run::u32 *rc);
+  /** Keep a refused hand-back aside if its maker's changes had been given up.
+   *  @param kept true if the task is done with */
+  clio::run::TaskResume KeepRefused(clio::run::shared_ptr<HandoffPushTask> &task,
+                                    bool *kept);
   /**
    * Test hook CLIO_TEST_REPLACE_FILE, "<ms> <ops to fail>": hold the first
    * operation that replaces an owed blob for ms, so a push can arrive
@@ -1097,6 +1303,16 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param pushed receives the number of blobs handed back
    */
   clio::run::TaskResume PushHandoff(clio::run::u32 owner, clio::run::u32 *pushed);
+  /** Note that a step of handing `e` back begins. @param step a literal */
+  void NotePush(clio::run::u32 owner, const HandoffEntry &e, const char *step);
+  /** Note the answer to the step NotePush() named. @param rc return code */
+  void NotePushed(clio::run::u32 owner, clio::run::u32 rc);
+  /** Log, now and then, which step keeps a blob from being handed back.
+   *  @param owner the container it is for */
+  void LogNotPushed(clio::run::u32 owner);
+  /** @return JSON members for CopyLists(): what this node still has to hand
+   *  back, and the last step of doing so; empty if nothing */
+  std::string WhatIsNotHandedBack();
   /**
    * Copy this container's shadow of one blob to its owner.
    * @param e the blob
@@ -1124,6 +1340,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::cte::core::SharedClient self_client_;
   /** Open the handoff log; on a restart, replay it into handoff_. */
   void OpenHandoffLog();
+  /** If the config names no handoff_log_path, keep the lists next to the
+   *  metadata log of the pool below. Warn if that one has none either. */
+  clio::run::TaskResume DefaultLogPath();
   /** Take in one record of it (handoff_mu_ held). */
   void ReplayHandoffLocked(clio::run::u32 type, const std::string &p);
   /**
@@ -1164,6 +1383,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::u64 owner_log_compact_at_ = kHandoffCompactBytes;
   /** OwedBlobs::Unsettled(), read without the lock. */
   std::atomic<bool> unsettled_{false};
+  std::atomic<const char *> sweep_step_{"not started"};  ///< SweepStep()
+  std::atomic<clio::run::u64> sweep_step_ms_{0};  ///< when, steady clock
   /** IpcManager::LeaseLapses() that NoteUnreachableLocked has dealt with. */
   std::atomic<clio::run::u64> lapses_seen_{0};
   bool is_restart_ = false;
