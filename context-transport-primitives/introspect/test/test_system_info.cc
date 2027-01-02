@@ -23,6 +23,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 using ctp::SystemInfo;
 using ctp::ipc::PosixShmMmap;
 
@@ -430,4 +434,28 @@ TEST_CASE("SystemInfoTouchPagesKeepsConcurrentWrites") {
   REQUIRE(SystemInfo::BulkFault(v.data(), v.size()));
   REQUIRE(v[0] == 'q');
   REQUIRE(v[v.size() - 1] == 'q');
+}
+
+TEST_CASE("BulkFaultParallel keeps contents and covers every page") {
+  // Larger than one thread's share, and neither end on a page boundary.
+  const size_t size = (size_t(200) << 20) + 777;
+  char *base = static_cast<char *>(SystemInfo::MapPrivateMemory(size + 100));
+  REQUIRE(base != nullptr);
+  char *p = base + 100;
+  p[0] = 'a';
+  p[size / 2] = 'b';
+  p[size - 1] = 'c';
+  REQUIRE(SystemInfo::BulkFaultParallel(p, size));
+  REQUIRE(p[0] == 'a');
+  REQUIRE(p[size / 2] == 'b');
+  REQUIRE(p[size - 1] == 'c');
+#if defined(__linux__)
+  std::vector<unsigned char> in((size + 100 + 4095) / 4096);
+  REQUIRE(mincore(base, size + 100, in.data()) == 0);
+  size_t absent = 0;
+  for (unsigned char m : in) absent += (m & 1) == 0;
+  REQUIRE(absent == 0);
+#endif
+  SystemInfo::UnmapMemory(base, size + 100);
+  REQUIRE_FALSE(SystemInfo::BulkFaultParallel(nullptr, size));
 }

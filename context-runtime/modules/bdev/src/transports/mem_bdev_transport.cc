@@ -95,7 +95,8 @@ bool MemBdevTransport::Init(const CreateParams& params,
       }
       if (want > 0) {
         auto begin = std::chrono::steady_clock::now();
-        ctp::SystemInfo::BulkFault(shm_base_, static_cast<size_t>(want));
+        ctp::SystemInfo::BulkFaultParallel(shm_base_,
+                                           static_cast<size_t>(want));
         populated_bytes_.store(want, std::memory_order_release);
         auto ms = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - begin)
