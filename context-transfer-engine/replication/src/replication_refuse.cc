@@ -602,14 +602,15 @@ clio::run::TaskResume Runtime::AwaitMayServe(TagId tag, std::string name,
   CLIO_TASK_BODY_BEGIN
   *ok = true;
   const clio::run::u32 owner = OwnerOf(tag, name);
-  // A live owner's copies change here on its behalf. And what this node
-  // changed itself for a dead one, it has.
-  if (OwedRound() &&
-      (owner == container_id_ ||
-       (!ContainerAlive(owner) && !HoldsChangeFor(owner, tag, name)))) {
-    CLIO_CO_AWAIT(AwaitKnown(ok));
-  }
-  if (*ok && RefuseOldCopy(owner)) *ok = false;
+  // What this node changed itself for an absent owner, it has.
+  const bool changed =
+      owner != container_id_ && HoldsChangeFor(owner, tag, name);
+  if (OwedRound() && !changed) CLIO_CO_AWAIT(AwaitKnown(ok));
+  // Not "and the owner is down": a node that just returned takes a dead owner
+  // for alive until its first probes fail, while others send it that owner's
+  // operations already. Only the hand-back to a live owner reads here.
+  const bool hand_back = changed && ContainerAlive(owner);
+  if (*ok && !hand_back && RefuseOldCopy(owner)) *ok = false;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -666,7 +667,7 @@ clio::run::TaskResume Runtime::AcceptMissing(std::string container,
   {
     std::istringstream in(container);
     const bool named = static_cast<bool>(in >> gone);
-    const bool old = named && RefuseOldCopy(gone);
+    const bool old = named && !ContainerAlive(gone) && RefuseOldCopy(gone);
     std::lock_guard<std::mutex> g(owed_->mu_);
     if (!named || (!old && (!refusing_.load() || missing_.count(gone) == 0))) {
       *answer = "refused: this node does not wait for node " + container;

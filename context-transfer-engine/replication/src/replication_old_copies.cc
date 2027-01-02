@@ -37,9 +37,9 @@
  * node then stands in for it, and would serve the old copies as current. So
  * before the owner confirms a change that a copy missed, it leaves a mark on
  * the nodes that are up: "the copies of my blobs on that node are old". A
- * returning node learns of the mark when it asks what it missed, and while the
- * owner is down it refuses that owner's blobs and tag xattrs, no others. The
- * owner withdraws the mark once the copies are up to date.
+ * returning node learns of the mark when it asks what it missed, and until the
+ * owner withdraws it, it refuses to stand in for that owner's blobs and tag
+ * xattrs, no others. The owner does that once the copies are up to date.
  */
 
 #include <clio_cte/core/blob_placement.h>
@@ -98,18 +98,16 @@ bool Runtime::OldCopiesOf(clio::run::u32 owner) {
 }
 
 bool Runtime::RefuseOldCopy(clio::run::u32 owner) {
-  if (owner == container_id_ || ContainerAlive(owner) || !OldCopiesOf(owner)) {
-    return false;
-  }
+  if (owner == container_id_ || !OldCopiesOf(owner)) return false;
   {
     std::lock_guard<std::mutex> g(owed_->mu_);
     if (accepted_.count(owner) != 0) return false;  // an operator's decision
   }
   if (LogAwayNow(&old_copies_logged_ms_)) {
-    HLOG(kError, "replication: node {} is down, and it made changes that the "
-         "copies here missed. This node refuses node {}'s data (Host is down) "
-         "until that one is back. If it is gone for good, accept the older "
-         "copies: clio-run pool give-up {} {}", owner, owner,
+    HLOG(kError, "replication: node {} made changes that the copies here "
+         "missed. This node refuses to serve them in its place (Host is down) "
+         "until it has brought them up to date. If it is gone for good, "
+         "accept the older copies: clio-run pool give-up {} {}", owner,
          pool_id_.ToString(), owner);
   }
   return true;

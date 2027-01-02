@@ -1133,8 +1133,10 @@ class Runtime : public clio::cte::core::CoreInterposer {
   void CountOldCopiesLocked();
   /** @return whether the copies of `owner`'s blobs here may be old */
   bool OldCopiesOf(clio::run::u32 owner);
-  /** @return whether an operation must be refused: the owner is down, and
-   *  what this node has of its blobs may be old */
+  /** @param owner whose place this node was asked to take; it need not know
+   *  yet that the owner is down
+   *  @return whether it must refuse: its copies of the blobs may be old, and
+   *  no operator has accepted them */
   bool RefuseOldCopy(clio::run::u32 owner);
   /** RefuseOldCopy for any owner this node may be standing in for. */
   bool RefuseAnyOldCopy();
@@ -1172,7 +1174,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  @param ok false if it refuses */
   clio::run::TaskResume AwaitKnown(bool *ok);
   /** AwaitKnown for one blob, except where this node surely has the current
-   *  copy or is only told to change one by its owner. */
+   *  copy. Not for what an owner does to its copies here. */
   clio::run::TaskResume AwaitMayServe(TagId tag, std::string name, bool *ok);
   /** Whether this node may change a dead owner's blob now.
    *  @param hold see EnsureMark
