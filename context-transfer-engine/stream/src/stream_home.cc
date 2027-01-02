@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cerrno>
+#include <memory>
 
 namespace clio::cte::stream {
 
@@ -192,6 +193,40 @@ clio::run::u64 Runtime::ApplySizeOpLocked(const clio::cte::core::TagId &tag,
   return st.size_;
 }
 
+clio::run::TaskResume Runtime::SyncLogOffWorker(bool &ok) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    // The first sync that starts from here on covers what is logged now.
+    const clio::run::u64 want = log_syncs_started_.load() + 1;
+    ok = true;
+    if (!log_.Unsynced()) CLIO_CO_RETURN;  // nothing new, none under way
+    while (ok && log_syncs_done_.load() < want) {
+      if (log_sync_busy_.exchange(true)) {
+        CLIO_CO_AWAIT(clio::run::yield(kBusyPollUs));
+        continue;
+      }
+      const clio::run::u64 mine = log_syncs_started_.fetch_add(1) + 1;
+      auto done = std::make_shared<std::atomic<bool>>(false);
+      auto good = std::make_shared<bool>(false);
+      log_sync_pool_.Submit([this, done, good] {
+        *good = log_.Sync();
+        done->store(true, std::memory_order_release);
+      });
+      while (!done->load(std::memory_order_acquire)) {
+        CLIO_CO_AWAIT(clio::run::yield(kBusyPollUs));
+      }
+      ok = *good;
+      if (ok) log_syncs_done_.store(mine);
+      log_sync_busy_.store(false);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::SizeOp(clio::run::shared_ptr<SizeOpTask> &task) {
   CLIO_TASK_BODY_BEGIN
   {
@@ -210,7 +245,9 @@ clio::run::TaskResume Runtime::SizeOp(clio::run::shared_ptr<SizeOpTask> &task) {
   if (op == StreamSizeOp::kSync) {
     // Sizes are logged with write(2) only; an fsync of a file makes every
     // size this home recorded survive power loss.
-    task->return_code_ = log_.Sync() ? 0u : static_cast<clio::run::u32>(EIO);
+    bool synced = false;
+    CLIO_CO_AWAIT(SyncLogOffWorker(synced));
+    task->return_code_ = synced ? 0u : static_cast<clio::run::u32>(EIO);
     CLIO_CO_RETURN;
   }
   for (;;) {

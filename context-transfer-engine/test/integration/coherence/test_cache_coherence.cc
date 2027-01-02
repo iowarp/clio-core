@@ -163,6 +163,21 @@ bool Barrier(const clio::cte::core::TagId &tag_id) {
   return true;
 }
 
+/**
+ * Wait until every put this node made so far has landed at its blob's home.
+ * A put through the shm cache returns once its bytes are in this node's
+ * segment; until they land, a read here returns them, whoever else wrote the
+ * blob since. Agreement between nodes is promised from here on.
+ * @param tag_id any tag (the barrier covers all of this node's puts)
+ * @return true on rc==0
+ */
+bool Land(const clio::cte::core::TagId &tag_id) {
+  auto sync = Chain()->AsyncSyncTag(tag_id, clio::run::PoolQuery::Local(), -1,
+                                    nullptr, clio::cte::core::kSyncLandOnly);
+  sync.Wait();
+  return sync->GetReturnCode() == 0;
+}
+
 /** Read tag/name fully through the chain into buf; true on rc==0. */
 bool ReadFull(const clio::cte::core::TagId &tag_id, const std::string &name,
               char *buf, clio::run::u64 size) {
@@ -189,6 +204,7 @@ TEST_CASE("Coherence - put once read many (reader-local DRAM)",
     put.Wait();
     REQUIRE(put->GetReturnCode() == 0);
   }
+  REQUIRE(Land(tag_id));
   REQUIRE(Barrier(tag_id));
 
   // ...then repeatedly reads its neighbor's.
@@ -241,6 +257,7 @@ static void SegmentedRound(const clio::cte::core::TagId &tag_id,
     put.Wait();
     REQUIRE(put->GetReturnCode() == 0);
   }
+  REQUIRE(Land(tag_id));
   REQUIRE(Barrier(tag_id));
 
   // Full read: every segment must be exactly its writer's ROUND-STAMPED
@@ -294,6 +311,7 @@ static void FragmentedRound(const clio::cte::core::TagId &tag_id,
     put.Wait();
     REQUIRE(put->GetReturnCode() == 0);
   }
+  REQUIRE(Land(tag_id));
   REQUIRE(Barrier(tag_id));
 
   // Eventual coherence: re-read until the content is ONE writer's complete

@@ -633,6 +633,7 @@ clio::run::TaskResume Runtime::PushInodeAttrs(clio::run::u64 packed,
   r.id_ = packed;
   std::map<clio::run::u32, clio::run::u64> holders, leases;
   clio::run::u64 seq = 0, size = 0;
+  FsAttr a;
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     auto fit = inodes_.find(packed);
@@ -640,7 +641,6 @@ clio::run::TaskResume Runtime::PushInodeAttrs(clio::run::u64 packed,
     InodeState &fi = *fit->second;
     seq = ++fi.push_seq_;
     size = FileSize(fi);
-    FsAttr a;
     InodeAttrLocked(fi, &a);
     r.str_ = EncInodePush(a, fi.symlink_, seq);
     holders = fi.holders_;
@@ -648,7 +648,7 @@ clio::run::TaskResume Runtime::PushInodeAttrs(clio::run::u64 packed,
   }
   // The change is in memory here: the daemons' leases on it are revoked
   // now, before the pushes that precede the ack (as StoreAndPushInode).
-  BumpDirGen(packed);
+  BumpInodeStat(packed, a);
   std::vector<clio::run::u32> gone;
   if (self_push != nullptr && holders.count(skip) != 0) {
     *self_push = r.str_;  // the forwarder applies it before it replies
@@ -1119,11 +1119,11 @@ void Runtime::RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr) {
   auto cit = icache_.find(packed);
   if (cit != icache_.end() && SameAttr(cit->second.attr_, attr) &&
       iloading_.count(packed) == 0) {
-    BumpDirGen(packed);  // the daemons re-read it
+    BumpInodeStat(packed, attr);  // the daemons re-read it
     return;
   }
   if (cit != icache_.end()) icache_.erase(cit);
-  BumpDirGen(packed);
+  BumpInodeStat(packed, attr);
   auto lit = iloading_.find(packed);
   if (lit != iloading_.end()) {
     lit->second.attr_ = attr;
@@ -1143,8 +1143,9 @@ int Runtime::ApplyInodePush(const FsReq &req) {
   struct Bump {
     Runtime *rt;
     clio::run::u64 id;
-    ~Bump() { rt->BumpDirGen(id); }
-  } bump{this, req.id_};
+    FsAttr attr;
+    ~Bump() { rt->BumpInodeStat(id, attr); }
+  } bump{this, req.id_, ent.attr_};
   CheckPageWatch(req.id_, ent.attr_.mark_);
   if (TraceInode()) {
     auto ci = icache_.find(req.id_);

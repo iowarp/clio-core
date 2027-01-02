@@ -21,7 +21,7 @@ Everything else is hash_fs:</p>
     <tr><td>Inodes, directory blocks, block logs, homes</td><td>hash_fs containers</td><td>The same</td></tr>
     <tr><td><code>write()</code></td><td>Bytes copied into an IPC buffer, one <code>Write</code> task; the container puts the pages into the chain and raises the size at the inode's home before replying</td><td>Each page copied into the node's shm cache segment by the client process, no task; the size is remembered in that process</td></tr>
     <tr><td><code>read()</code></td><td>One <code>Read</code> task</td><td>Segment hit: a copy, no task. Miss: one hash_fs <code>Read</code> task, or a <code>GetBlob</code> task to the local cache when this process has unpublished writes of the file</td></tr>
-    <tr><td>Many small reads moving through one file together</td><td>Each read goes to the page's owner</td><td>The same, and the owners load the next pages into their cache ahead of the readers (<code>read_ahead_pages</code>, default 32)</td></tr>
+    <tr><td>Many small reads moving through one file together</td><td>Each read goes to the page's owner; the owners load the next pages into the volatile core of the write-back cache ahead of the readers (<code>read_ahead_pages</code>, default 32)</td><td>The same, but they load them into the shm cache segment</td></tr>
     <tr><td>File size seen by other nodes</td><td>Raised by every write</td><td>Raised at close, fsync and truncate (close-to-open)</td></tr>
   </tbody>
 </table></div>

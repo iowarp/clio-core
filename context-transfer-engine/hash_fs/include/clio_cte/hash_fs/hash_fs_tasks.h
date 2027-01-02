@@ -163,9 +163,9 @@ struct FilesystemConfig {
   /**
    * How many 1 MiB pages to load ahead of many small reads that move through
    * one file together (YAML `read_ahead_pages`). The pages' owners load them
-   * into the cache below, so this only helps over the shm write-through
-   * cache. 0 is off; -1 (the default) is the module's own choice: 32 in
-   * shm_hashfs, off in hash_fs.
+   * into the cache below (the shm write-through cache, or the volatile core
+   * of a write-back or write-through cache), so this does nothing useful
+   * without one. 0 is off; -1 (the default) is 32.
    */
   int read_ahead_pages_;
 

@@ -30,6 +30,7 @@
 
 #include <clio_ctp/util/config_parse.h>
 #include <clio_cte/core/blob_placement.h>
+#include <clio_cte/hash_fs/fs_xattr_record.h>
 #include <clio_cte/hash_fs/hash_fs_runtime.h>
 #include <clio_runtime/evlat.h>
 
@@ -91,54 +92,10 @@ inline clio::run::u64 NowUtcNs() {
 }
 
 
-// ---- extended-attribute (xattr) blob (de)serialization ----
-// A file's xattrs are stored as ONE blob under the global xattr tag, named by
-// the file's packed id (decimal). Payload = repeated records
-// [u32 name_len][name][u32 val_len][val] (values may hold NULs).
+// ---- extended-attribute (xattr) blobs: see fs_xattr_record.h ----
+/** @return the name of an inode's blob under the global xattr tag */
 inline std::string XattrKey(clio::run::u64 packed) {
   return std::to_string(packed);
-}
-inline void PutU32(std::string &out, clio::run::u32 v) {
-  char b[4];
-  std::memcpy(b, &v, 4);  // host is little-endian on all supported targets
-  out.append(b, 4);
-}
-/** The record of an inode without xattrs any more: the start of an empty name,
- *  which DeserializeXattrs (of earlier builds too) reads as none. */
-const std::string kNoXattrs(4, '\0');
-
-inline std::string SerializeXattrs(
-    const std::vector<std::pair<std::string, std::string>> &xa) {
-  std::string out;
-  for (const auto &kv : xa) {
-    PutU32(out, static_cast<clio::run::u32>(kv.first.size()));
-    out.append(kv.first.data(), kv.first.size());
-    PutU32(out, static_cast<clio::run::u32>(kv.second.size()));
-    out.append(kv.second.data(), kv.second.size());
-  }
-  return out;
-}
-inline std::vector<std::pair<std::string, std::string>> DeserializeXattrs(
-    const char *data, size_t len) {
-  std::vector<std::pair<std::string, std::string>> xa;
-  size_t pos = 0;
-  while (pos + 4 <= len) {
-    clio::run::u32 nlen = 0;
-    std::memcpy(&nlen, data + pos, 4);
-    pos += 4;
-    if (pos + nlen > len) break;
-    std::string name(data + pos, nlen);
-    pos += nlen;
-    if (pos + 4 > len) break;
-    clio::run::u32 vlen = 0;
-    std::memcpy(&vlen, data + pos, 4);
-    pos += 4;
-    if (pos + vlen > len) break;
-    std::string val(data + pos, vlen);
-    pos += vlen;
-    xa.emplace_back(std::move(name), std::move(val));
-  }
-  return xa;
 }
 
 /** Random backoff (us) for a two-party operation that lost a race. */
@@ -196,7 +153,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   next_pool_id_ = cfg.next_pool_id_;
   page_score_ = cfg.PageScore();
   read_ahead_pages_ = cfg.read_ahead_pages_ < 0
-                          ? DefaultReadAheadPages()
+                          ? kReadAheadPages
                           : static_cast<clio::run::u64>(cfg.read_ahead_pages_);
   if (page_score_.Enabled()) {
     HLOG(kInfo, "filesystem: file data pages are placed with score {} (the "
@@ -262,8 +219,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
            sp->GetReturnCode());
     }
     auto *pm = CLIO_POOL_MANAGER;
+    // Never the static container: it has no sizes, so each file read through
+    // it would look empty (#1832).
     clio::run::ContainerHold h =
-        pm->GetRealOrStaticContainer(cfg.stream_pool_id_).get();
+        pm->GetLocalContainer(cfg.stream_pool_id_).get();
     if (h && dynamic_cast<clio::cte::stream::Runtime *>(&*h) != nullptr) {
       stream_hold_ = h;
       // Deferred appends are merged into the same page blobs by the stream
@@ -275,6 +234,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     } else {
       HLOG(kError, "filesystem: no local stream container for pool {}",
            cfg.stream_pool_id_);
+      fields->return_code_ = EIO;  // every file would read as empty
+      CLIO_CO_RETURN;
     }
   }
   {
@@ -1636,9 +1597,11 @@ clio::run::TaskResume Runtime::AdvanceSize(
   }
   bool push = true;       // store the record and push it
   bool push_only = false; // push the attributes, store the record later
+  FsAttr after;           // what this container's own daemons may not know yet
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     StampSizePush(*task, fi.get());
+    InodeAttrLocked(*fi, &after);
     // A stand-in stores the record at once: its stream log stays here when
     // the home returns, which takes the size from the record.
     const bool stand_in = InodeHome(task->tag_packed_) != container_id_;
@@ -1654,6 +1617,8 @@ clio::run::TaskResume Runtime::AdvanceSize(
     }
   }
   size_hold.reset();
+  // A push tells them as well; without one nothing else would.
+  if (!push && !push_only) BumpInodeStat(task->tag_packed_, after);
   int ferr = 0;
   const clio::run::u64 adv_t1 = AdvNowUs();
   if (push_only) {
@@ -2410,6 +2375,7 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
   // way), not every record this container has dirty.
   const clio::run::u64 since = DirtySeq();
   bool push = false;
+  FsAttr after;
   {
     // Published AFTER every PutBlob completed, so the mirror can lag the
     // file but never lead it. The record is logged at close -- except when
@@ -2422,6 +2388,7 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     fi->ctime_ = LaterStamp(fi->ctime_, now);
     if (done != 0) NoteDataLocked(fi.get(), task->task_id_);
     fi->dirty_ = true;
+    InodeAttrLocked(*fi, &after);
     // A stand-in stores it before the ack as well (see AdvanceSize).
     const bool stand_in = InodeHome(FsPack(tag_id)) != container_id_;
     if (done != 0 && (stand_in || NeedSizePushLocked(*fi, end))) {
@@ -2431,6 +2398,7 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     }
   }
   size_hold.reset();
+  if (!push) BumpInodeStat(FsPack(tag_id), after);  // see AdvanceSize
   task->bytes_written_ = done;
   task->new_size_ = new_size;
   task->return_code_ = ok ? 0 : (no_space ? ENOSPC : EIO);
@@ -3515,10 +3483,8 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(g);
         grc = g->GetReturnCode();
-        if (grc == 0) {
-          xa = DeserializeXattrs(buf.ptr_, len);
-        } else {
-          resp.rc_ = EIO;
+        if (grc != 0 || !DeserializeXattrs(buf.ptr_, len, &xa)) {
+          resp.rc_ = EIO;  // with rc 0: the record is damaged
         }
         ipc->FreeBuffer(buf);
       } else {
@@ -3581,7 +3547,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
   if (store) {
     // Removing the last one leaves a record that says "none": with the blob
     // deleted, a stand-in for its owner cannot tell that from a lost copy.
-    const std::string payload = xa.empty() ? kNoXattrs : SerializeXattrs(xa);
+    const std::string payload = SerializeXattrs(xa);
     auto *ipc = CLIO_IPC;
     ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(payload.size());
     if (buf.IsNull()) {

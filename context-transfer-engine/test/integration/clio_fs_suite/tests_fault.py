@@ -3631,8 +3631,16 @@ def t_newer_node_stops_the_others(ctx):
   ctx.ok(0, 'write_file', path=ctx.p('f'), size=4096, seed=1, fsync=True)
   sizes = _runtime_log_sizes(ctx)
   cl.extra_env['CLIO_TEST_VOLUME_VERSION'] = '99'
+  h = ctx.hosts[new]
   try:
-    _restart_one(ctx, new)
+    cl.kill_fuse(h)
+    cl.kill_runtime(h)
+    cl.start_runtime(h)
+    ctx.check(cl.runtime_up(h) is True, f'node{new} {h}: runtime did not start')
+    # Not required to succeed: the others may stop serving before it is done,
+    # and it reads the root directory from one of them.
+    ctx.metrics['newer_node_mounted'] = cl.mount(h) is True
+    cl.agents.pop(h, None)
   finally:
     cl.extra_env.pop('CLIO_TEST_VOLUME_VERSION')
   t0 = time.time()
