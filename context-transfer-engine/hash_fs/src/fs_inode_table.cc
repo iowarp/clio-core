@@ -691,6 +691,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
   auto wait_t0 = std::chrono::steady_clock::now();
   HomeMovedWait moved;
   double next_report_s = kSlowBlockOpS;
+  int moves = 0;  // times the home moved while it was asked
   DropBlocksIfHeldDead();
   for (int attempt = 0;; ++attempt) {
     const TableBlockKey key{dir, k};
@@ -757,12 +758,15 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       continue;
     }
     if ((lrc == EIO || (mine && lrc == EHOSTDOWN)) &&
-        BlockHome(dir, k) != home && attempt < 3) {
+        BlockHome(dir, k) != home && ++moves <= 3) {
       // The home died while it was asked, and failover has since moved the
       // block to its successor, which holds its replica: ask there instead
       // of failing a lookup the cluster can still answer. Or this node stood
       // in for the home and lost that right while it read the block, since
-      // other nodes hear the home again: ask the home (#1839).
+      // other nodes hear the home again: ask the home (#1839). That one gets
+      // the whole wait: what the last one used up says nothing about it.
+      wait_t0 = std::chrono::steady_clock::now();
+      next_report_s = kSlowBlockOpS;
       continue;
     }
     if (!mine && lrc == EIO &&

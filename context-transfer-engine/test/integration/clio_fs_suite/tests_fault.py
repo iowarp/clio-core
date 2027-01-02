@@ -5612,7 +5612,8 @@ def t_load_waits_for_returning_home(ctx):
   ctx.cl.hold_standin(ctx.hosts[standin], 'load')
 
   def create(_):
-    r = ctx.ok(1, 'sh', cmd=f'touch {d}/new', timeout=200)
+    # On the stand-in: another node that looks up the name there asks again.
+    r = ctx.ok(standin, 'sh', cmd=f'touch {d}/new', timeout=200)
     t_end['created'] = time.time()
     return r
 
@@ -5621,13 +5622,18 @@ def t_load_waits_for_returning_home(ctx):
     _bring_back(ctx, victim)
 
   def release(_):
-    said = _await_log(ctx, ctx.hosts[standin], 'too few to take over', heard,
-                      80)
+    # All on the node itself: its right ends for good seconds after the line
+    # (IpcManager::ReturnWaitSec), and elsewhere the log shows late (NFS).
+    log = ctx.cl.log_path(ctx.hosts[standin], 'runtime')
+    hold = f'{ctx.cl.local_root}/test_standin'
+    rc, _ = sh(ctx.hosts[standin], 'for i in $(seq 800); do '
+               f'tail -c +{heard + 1} {log} | '
+               f"grep -q 'too few to take over' && rm -f {hold} && exit 0; "
+               'sleep 0.1; done; exit 1', timeout=120)
     t_end['released'] = time.time()
-    ctx.cl.hold_standin(ctx.hosts[standin], None)
-    time.sleep(3)
+    time.sleep(1)
     ctx.cl.heal(ctx.hosts[standin])
-    return said
+    return rc == 0
 
   try:
     made, _, said = parallel(lambda f: f(None), [create, back, release])
@@ -5641,6 +5647,12 @@ def t_load_waits_for_returning_home(ctx):
             'the create did not wait for a stand-in that lost its right: '
             'nothing was tested')
   ctx.check(made['rc'] == 0, f'the create fails: {made["err"]}')
+  # A client repeats a lookup that fails, which hides it; a create it does not.
+  rc, gave_up = sh(ctx.hosts[standin],
+                   f"tail -c +{heard + 1} "
+                   f"{ctx.cl.log_path(ctx.hosts[standin], 'runtime')} | "
+                   "grep -a 'loading inode-table block .* fails'", timeout=30)
+  ctx.check(rc != 0, f'the stand-in gave up on a block: {gave_up}')
   _check_listed(ctx, {d: {'probe', 'new'}}, 'after the return')
 
 
