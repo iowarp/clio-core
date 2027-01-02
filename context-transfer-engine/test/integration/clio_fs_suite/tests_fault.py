@@ -2473,7 +2473,8 @@ def t_rejoined_home_tells_lease_holders(ctx):
   t0 = time.time()
   while time.time() - t0 < 45:
     for d in dirs:
-      ctx.ok(h, 'sh', cmd=f'mkdir {d}/x{k}')
+      r = ctx.ok(h, 'sh', cmd=f'mkdir {d}/x{k}')
+      ctx.check(r['rc'] == 0, f'round {k}: mkdir fails: {r["err"]}')
     t1 = time.time()
     todo = set(dirs)
     while todo and time.time() - t1 < 20:

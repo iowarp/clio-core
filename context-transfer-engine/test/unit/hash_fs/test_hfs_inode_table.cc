@@ -239,7 +239,7 @@ TEST_CASE("inode_table_delta_apply", "[fs][inodetable]") {
 
 TEST_CASE("inode_table_push_during_fetch", "[fs][inodetable]") {
   // What a home pushes while a node fetches the block must not be lost: the
-  // home counts that node as up to date from then on (#1840).
+  // home counts that node as up to date from then on.
   InodeTableBlock fetched;
   fetched.dir_ = 7;
   fetched.version_ = 10;

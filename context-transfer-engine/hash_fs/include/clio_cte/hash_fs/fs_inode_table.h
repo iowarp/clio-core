@@ -671,7 +671,7 @@ inline bool ApplyTableOps(InodeTableBlock *b, const TableDelta &x) {
 /**
  * Apply a change that arrived while the block was being fetched. The home
  * counts it as taken, so it must not be lost: not a snapshot either, which is
- * what a home sends first after it loaded the block again (#1840).
+ * what a home sends first after it loaded the block again.
  * @param b the fetched block
  * @param x the change, of any kind
  * @return false if `b` cannot be brought up to date with it (the block must
