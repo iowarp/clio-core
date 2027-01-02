@@ -378,6 +378,37 @@ FsSsize GenericFs::ReadResidentFd(int fd, void *buf, size_t count,
   return f ? f->ReadResidentFd(fd, buf, count, offset) : -1;
 }
 
+int GenericFs::SpaceInfo(FsSpace *out) {
+  constexpr auto kTtl = std::chrono::seconds(1);
+  Filesystem *f = Connected();
+  if (f == nullptr) return -1;
+  const auto now = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> g(space_mu_);
+    if (space_valid_ && (space_asking_ || now - space_at_ < kTtl)) {
+      *out = space_;
+      return 0;
+    }
+    space_asking_ = true;
+  }
+  FsSpace got;
+  const int rc = f->SpaceInfo(&got);
+  const int err = errno;
+  std::lock_guard<std::mutex> g(space_mu_);
+  space_asking_ = false;
+  if (rc == 0) {
+    space_ = got;
+    space_valid_ = true;
+  }
+  space_at_ = now;  // after a failure too: do not ask dead nodes every time
+  if (!space_valid_) {
+    errno = err;
+    return -1;
+  }
+  *out = space_;
+  return 0;
+}
+
 int GenericFs::StatPathInfo(const std::string &raw_path, FsStat *out) {
   Filesystem *f = Connected();
   return f ? f->StatPathInfo(StripClioPrefix(raw_path), out) : -1;

@@ -476,6 +476,12 @@ void Runtime::Execute(OpTask *t) {
       rc = fs.Flush(t->ino_, t->flags_ != 0 ? &t->lost_seen_ : nullptr);
       t->mount_ = mount_;
       break;
+    case SingleFsOp::kSpace: {
+      clio::run::u64 free_bytes = 0;
+      rc = fs.GetStore()->FreeBytes(&free_bytes, &t->attr_.size);
+      t->result_ = static_cast<clio::run::i64>(free_bytes);
+      break;
+    }
     default:
       rc = ENOSYS;
       break;

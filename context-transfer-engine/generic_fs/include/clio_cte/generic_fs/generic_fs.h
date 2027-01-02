@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -114,6 +115,14 @@ class CLIO_CTE_GFS_API GenericFs {
                     std::vector<std::string> *names);
   int RemovexattrPath(const std::string &raw_path, const std::string &name);
   FsSsize ReadResidentFd(int fd, void *buf, size_t count, FsOff offset);
+  /**
+   * The filesystem's space (Filesystem::SpaceInfo), at most a second old:
+   * programs ask once per file they write, and each answer asks every node.
+   * While the nodes cannot answer, the last answer stands.
+   * @param out receives it
+   * @return 0, or -1 with errno if there has been no answer yet
+   */
+  int SpaceInfo(FsSpace *out);
   /** stat(2) of a clio:: path as an FsStat. */
   int StatPathInfo(const std::string &raw_path, FsStat *out);
 
@@ -207,6 +216,12 @@ class CLIO_CTE_GFS_API GenericFs {
 
   std::atomic<Filesystem *> fs_{nullptr};
   std::mutex connect_mu_;
+
+  std::mutex space_mu_;  ///< guards the members below
+  FsSpace space_;        ///< the last answer of SpaceInfo
+  bool space_valid_ = false;   ///< there is one
+  bool space_asking_ = false;  ///< a caller is getting a new one
+  std::chrono::steady_clock::time_point space_at_;  ///< when it was asked
 };
 
 /** The process-wide GenericFs. */

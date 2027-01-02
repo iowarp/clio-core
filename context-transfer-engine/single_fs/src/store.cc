@@ -659,11 +659,12 @@ int Store::DeleteOldTag(u64 ino) {
   return CoreErrno(d->GetReturnCode());
 }
 
-int Store::FreeBytes(u64 *bytes) {
+int Store::FreeBytes(u64 *bytes, u64 *total) {
   auto f = core_.AsyncGetCapacity(PoolQuery::Local());
   f.Wait();
   if (f->GetReturnCode() != 0) return EIO;
   *bytes = f->remaining_capacity_;
+  if (total != nullptr) *total = f->total_capacity_;
   return 0;
 }
 

@@ -465,6 +465,35 @@ def t_fsync(ctx):
   ctx.metrics['statvfs_GiB'] = round(s['blocks'] * s['bsize'] / 2**30, 1)
 
 
+@test('statvfs_follows_use', 'posix')
+def t_statvfs_follows_use(ctx):
+  """statvfs reports the store's space: every node the same total, 256 MiB
+  written and synced are gone from the free space and come back once the file
+  is deleted (#1694)."""
+  size, n = 256 * MiB, len(ctx.hosts)
+
+  def space(i):
+    s = ctx.ok(i, 'statvfs', path=ctx.dir)
+    return s['blocks'] * s['bsize'], s['bfree'] * s['bsize']
+
+  def until(good, what):
+    end = time.time() + 60
+    while not good(space(0)[1]):
+      ctx.check(time.time() < end, f'{what}: {space(0)[1] >> 20} MiB free, '
+                                   f'{before >> 20} before')
+      time.sleep(1)
+
+  totals = {space(i)[0] for i in range(n)}
+  ctx.check(len(totals) == 1, f'the nodes report different totals: {totals}')
+  total, before = space(0)
+  ctx.check(0 < before <= total < 1 << 50, f'{before} free of {total}')
+  ctx.ok(0, 'write_file', path=ctx.p('big'), size=size, seed=1, fsync=True)
+  until(lambda free: free <= before - size * 3 // 4, 'after the write')
+  ctx.ok(0, 'unlink', path=ctx.p('big'))
+  until(lambda free: free >= before - size // 4, 'after the delete')
+  ctx.metrics['total_GiB'] = round(total / 2**30, 1)
+
+
 @test('fallocate', 'posix', max_nodes=1)
 def t_fallocate(ctx):
   """posix_fallocate extends size; punch-hole zeros a range (or EOPNOTSUPP)."""

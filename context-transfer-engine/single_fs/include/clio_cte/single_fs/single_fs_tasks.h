@@ -161,6 +161,7 @@ enum class SingleFsOp : clio::run::u32 {
                    ///< wait) -> result_ (last stamp), data_ (ids of files
                    ///< whose data others changed since, 8 bytes each; the
                    ///< id 0: any file)
+  kSpace,          ///< -> attr (size: bytes in all), result_ (bytes free)
 };
 
 /** Attributes as single_fs reports them (single_fs::Attr on the wire). */

@@ -201,6 +201,7 @@ class Client : public clio::run::ContainerClient,
                     std::vector<std::string> *names) override;
   int RemovexattrPath(const std::string &path,
                       const std::string &name) override;
+  int SpaceInfo(clio::cte::fs::FsSpace *out) override;
   int ReaddirPath(const std::string &path,
                   std::vector<std::string> *out) override;
   int StatPathInfo(const std::string &path,

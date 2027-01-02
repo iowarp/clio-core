@@ -1729,6 +1729,22 @@ int Client::RemovexattrPath(const std::string &path, const std::string &name) {
   return 0;
 }
 
+int Client::SpaceInfo(clio::cte::fs::FsSpace *out) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = Cte()->AsyncGetCapacity(clio::run::PoolQuery::Broadcast());
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  out->total_bytes = t->total_capacity_;
+  out->free_bytes = t->remaining_capacity_;
+  return 0;
+}
+
 bool Client::PoolShape(clio::run::u32 *self, clio::run::u32 *count) {
   auto *ipc = CLIO_CPU_IPC;
   auto task = ipc->NewTask<MonitorTask>(clio::run::CreateTaskId(), pool_id_,

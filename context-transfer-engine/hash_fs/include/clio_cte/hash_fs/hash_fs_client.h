@@ -1397,6 +1397,7 @@ class Client : public clio::cte::core::Client,
                     std::vector<std::string> *names) override;
   int RemovexattrPath(const std::string &path,
                       const std::string &name) override;
+  int SpaceInfo(clio::cte::fs::FsSpace *out) override;
   clio::cte::fs::FsSsize ReadResidentFd(int fd, void *buf, size_t count,
                                         clio::cte::fs::FsOff offset) override;
   /**

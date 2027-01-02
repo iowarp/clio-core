@@ -897,6 +897,15 @@ int Client::RemovexattrPath(const std::string &path, const std::string &name) {
   return Fail(RemoveXattr(ino, name));
 }
 
+int Client::SpaceInfo(clio::cte::fs::FsSpace *out) {
+  auto f = Go(NewOp(SingleFsOp::kSpace));
+  const int rc = static_cast<int>(f->GetReturnCode());
+  if (rc != 0) return Fail(rc);
+  out->total_bytes = f->attr_.size;
+  out->free_bytes = static_cast<u64>(f->result_);
+  return 0;
+}
+
 }  // namespace clio::cte::single_fs
 
 CLIO_CLIENT_CC(clio::cte::single_fs::Client)
