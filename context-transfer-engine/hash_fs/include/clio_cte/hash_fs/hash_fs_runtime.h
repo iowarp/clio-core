@@ -4329,11 +4329,17 @@ class Runtime : public clio::run::Container {
    * Count one more link on an inode, ahead of a new name.
    * @param id the inode
    * @param name the name, for the log
+   * @param held the directory (packed) and leaf of the name the caller found
+   *        the inode by: one the inode counts as removed came back with a
+   *        lost node, and is counted again (#1677)
+   * @param made the same of the new name
    * @param nr receives the owner's answer; rc_ != 0: the caller must not
    *        add the name
    */
-  clio::run::TaskResume AddLink(clio::run::u64 id, const std::string &name,
-                                FsResp &nr);
+  clio::run::TaskResume AddLink(
+      clio::run::u64 id, const std::string &name,
+      const std::pair<clio::run::u64, std::string> &held,
+      const std::pair<clio::run::u64, std::string> &made, FsResp &nr);
   /**
    * Take back a rename's destination row because its source row could not
    * be removed: give the replaced name back, or remove the row.

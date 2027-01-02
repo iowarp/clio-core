@@ -169,6 +169,19 @@ TEST_CASE("purge rule: a name is noted once", "[purge_rule]") {
   REQUIRE(v.back().leaf_ == "99");
 }
 
+TEST_CASE("purge rule: a name that is there again is struck",
+          "[purge_rule]") {
+  std::vector<GoneName> v;
+  NoteGoneName(&v, {1, "a", 10});
+  NoteGoneName(&v, {2, "a", 20});
+  REQUIRE_FALSE(TakeGoneName(&v, 1, "b"));
+  REQUIRE_FALSE(TakeGoneName(&v, 0, "a"));
+  REQUIRE(TakeGoneName(&v, 1, "a"));
+  REQUIRE_FALSE(TakeGoneName(&v, 1, "a"));
+  REQUIRE(v.size() == 1);
+  REQUIRE(v[0].dir_ == 2);
+}
+
 TEST_CASE("purge rule: retries back off and log once", "[purge_rule]") {
   PurgeBackoff b;
   REQUIRE(b.Due(0));

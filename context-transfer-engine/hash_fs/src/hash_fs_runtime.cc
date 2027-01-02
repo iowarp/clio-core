@@ -2857,12 +2857,18 @@ clio::run::TaskResume Runtime::Rmdir(clio::run::shared_ptr<RmdirTask> &task) {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::AddLink(clio::run::u64 id,
-                                       const std::string &name, FsResp &nr) {
+clio::run::TaskResume Runtime::AddLink(
+    clio::run::u64 id, const std::string &name,
+    const std::pair<clio::run::u64, std::string> &held,
+    const std::pair<clio::run::u64, std::string> &made, FsResp &nr) {
   CLIO_TASK_BODY_BEGIN
   FsReq n;
   n.id_ = id;
   n.a_ = 1;
+  n.dir_id_ = held.first;
+  n.leaf_ = held.second;
+  n.b_ = made.first;
+  n.str2_ = made.second;
   n.str_ = name;
   CLIO_CO_AWAIT(CallInodeOwner(kShardInodeNlink, n, nr));
   // A full store: the owner counted the link but could not store the record.
@@ -2918,7 +2924,7 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
   // Hold an extra link while the name moves, so a crash between the two
   // halves leaves an over-counted (leaked) file, never a dangling entry.
   FsResp nr;
-  CLIO_CO_AWAIT(AddLink(id, dst, nr));
+  CLIO_CO_AWAIT(AddLink(id, dst, {sp, FsLeaf(src)}, {dp, FsLeaf(dst)}, nr));
   FsResp ir;
   ir.rc_ = nr.rc_;  // without the extra link the name must not move
   clio::run::u64 ver = 0;
@@ -3205,7 +3211,6 @@ clio::run::TaskResume Runtime::Link(clio::run::shared_ptr<LinkTask> &task) {
   const std::string target = FsNormPath(task->target_.str());
   const std::string link = FsNormPath(task->link_.str());
   CLIO_FS_RESOLVE(target, te, tp, erc);
-  (void)tp;
   if (erc != 0) {
     task->return_code_ = erc;
     CLIO_CO_RETURN;
@@ -3223,7 +3228,8 @@ clio::run::TaskResume Runtime::Link(clio::run::shared_ptr<LinkTask> &task) {
   // Count the link first: a crash before the name lands over-counts (a
   // leak), never leaves a name whose inode can be destroyed under it.
   FsResp nr;
-  CLIO_CO_AWAIT(AddLink(id, std::string(), nr));
+  CLIO_CO_AWAIT(AddLink(id, std::string(), {tp, FsLeaf(target)},
+                        {le.id_, FsLeaf(link)}, nr));
   if (nr.rc_ != 0) {
     task->return_code_ = nr.rc_;
     CLIO_CO_RETURN;
