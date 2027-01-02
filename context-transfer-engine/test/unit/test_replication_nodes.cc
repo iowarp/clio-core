@@ -120,8 +120,14 @@ class Cluster {
     }
   }
 
+  /** Shut every node down in order, all at once: a killed one would leave no
+   *  coverage data, and here each may wait for the others. */
   ~Cluster() {
-    for (auto &node : nodes_) node.Kill();
+    std::array<std::thread, kNodes> stops;
+    for (int n = 0; n < kNodes; ++n) {
+      stops[n] = std::thread([this, n] { nodes_[n].Stop(); });
+    }
+    for (auto &stop : stops) stop.join();
   }
 
   /** Start a node. @param n the node @param recover with what it stored */
