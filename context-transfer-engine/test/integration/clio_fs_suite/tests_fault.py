@@ -258,8 +258,31 @@ def t_unlink_open_node_power_loss(ctx):
   _unlink_node_power_loss(ctx, held_open=True)
 
 
-def _unlink_node_power_loss(ctx, held_open):
-  """Body of the two tests above. A stop file holds the purges until the node
+@test('rename_name_back_after_power_loss', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800)
+def t_rename_name_back(ctx):
+  """#1677: the same, but each name that came back is renamed before the file
+  is closed. The rename takes one link and drops one on a file that had none
+  left, so the file must not count as unlinked: the new name keeps it.
+  The unlink comes from another node than the open: libfuse only hides a file
+  that its own mount has open, and then it keeps a link."""
+  _unlink_node_power_loss(ctx, held_open=True, rename_back=True)
+
+
+def _rename_returned(ctx, files):
+  """Rename every file of `files` ([(path, seed)]) whose name is back.
+  @return the same list with the new paths, and how many were renamed"""
+  out, moved = [], 0
+  for p, seed in files:
+    r = ctx.call(0, 'rename', src=p, dst=f'{p}.new')
+    ok = bool(r.get('ok'))
+    moved += ok
+    out.append((f'{p}.new' if ok else p, seed))
+  return out, moved
+
+
+def _unlink_node_power_loss(ctx, held_open, rename_back=False):
+  """Body of the three tests above. A stop file holds the purges until the node
   is back (they run within 20 ms otherwise; held_open: the open files do), and
   a new CLIO_TEST_BOOT_ID makes its restart a reboot."""
   cl, n = ctx.cl, len(ctx.hosts)
@@ -296,7 +319,7 @@ def _unlink_node_power_loss(ctx, held_open):
       parallel(lambda h: sh(h, f'touch {stop}'), cl.hosts)
       time.sleep(1)
     for p, _ in files:
-      ctx.ok(0, 'unlink', path=p)
+      ctx.ok(1 if rename_back else 0, 'unlink', path=p)
     victim = cl.hosts[-1]
     if not held_open:
       cl.close_agents()
@@ -308,6 +331,8 @@ def _unlink_node_power_loss(ctx, held_open):
     time.sleep(15)  # the survivors notice, the stand-in hands back
     if held_open:
       time.sleep(75)  # past PurgeDeathMarginMs (fs_purge.h)
+      if rename_back:
+        files, ctx.metrics['renamed'] = _rename_returned(ctx, files)
       for h in handles:
         ctx.call(0, 'close', h=h)  # EIO for one the lost node served
       cl.close_agents()
@@ -326,6 +351,8 @@ def _unlink_node_power_loss(ctx, held_open):
       if not r.get('ok') or not r['ret']['ok']:
         bad.append(p)
     ctx.metrics['names_back'] = back
+    want = ctx.metrics.get('renamed', 0)
+    ctx.check(back >= want, f'{want - back} of {want} renamed files are gone')
     ctx.check(not bad, f'{len(bad)} of {back} names came back on a purged '
               f'file, e.g. {bad[:4]}')
     if back == 0:

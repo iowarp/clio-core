@@ -85,6 +85,24 @@ inline void NoteGoneName(std::vector<GoneName> *names, GoneName gone) {
 }
 
 /**
+ * Strike a name off the removed ones: it is there again.
+ * @param names the inode's removed names
+ * @param dir its directory, packed (0: no name, nothing is struck)
+ * @param leaf the entry's name
+ * @return whether it was among them
+ */
+inline bool TakeGoneName(std::vector<GoneName> *names, clio::run::u64 dir,
+                         const std::string &leaf) {
+  const auto it = std::find_if(
+      names->begin(), names->end(), [&](const GoneName &n) {
+        return dir != 0 && n.dir_ == dir && n.leaf_ == leaf;
+      });
+  if (it == names->end()) return false;
+  names->erase(it);
+  return true;
+}
+
+/**
  * Since when an inode's names have been gone, as far as a node loss is
  * concerned: the EARLIEST removal. An unlinked file may stay open, or keep
  * another link, long after a removal was lost with its node.

@@ -746,12 +746,25 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
     InodeAttrLocked(*fi, &resp.attr_);
     return 0;
   }
+  // A name the count no longer had: it came back with a lost node (#1677).
+  const bool back = TakeGoneName(&fi->gone_names_, req.dir_id_, req.leaf_);
   if (delta < 0 && req.dir_id_ != 0) {
     NoteGoneName(&fi->gone_names_,
                  {req.dir_id_, req.leaf_, SteadyMs()});  // (#1657)
   }
-  ChangeLinks(fi.get(), container_id_, delta,
-              (req.flags_ & kNlinkTakeBack) != 0);
+  if (delta > 0) {
+    TakeGoneName(&fi->gone_names_, req.b_, req.str2_);
+    if (back) ChangeLinks(fi.get(), container_id_, 1);
+  }
+  if (delta > 0 || !back) {
+    ChangeLinks(fi.get(), container_id_, delta,
+                (req.flags_ & kNlinkTakeBack) != 0);
+  }
+  if (fi->nlink_ != 0 && fi->orphan_) {
+    fi->orphan_ = false;  // it has a name: the last close must not purge it
+    std::lock_guard<std::mutex> lk(purge_mu_);
+    orphans_dirty_ = true;
+  }
   fi->ctime_ = LaterStamp(fi->ctime_, NowNs());
   InodeAttrLocked(*fi, &resp.attr_);
   if (fi->nlink_ == 0) {
