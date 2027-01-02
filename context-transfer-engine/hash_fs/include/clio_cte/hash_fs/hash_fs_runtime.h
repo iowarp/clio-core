@@ -1118,6 +1118,7 @@ class Runtime : public clio::run::Container {
   std::atomic<bool> volume_refused_{false};  ///< it may not
   std::atomic<bool> create_done_{false};     ///< Create returned
   bool start_finished_ = false;       ///< FinishStart ran (Create, StepVolume)
+  bool names_owed_ = false;  ///< StepVolume must run RepublishHomeNames
   /** When to ask the others for their version next (SteadyMs). */
   clio::run::u64 peers_ask_ms_ = 0;
   std::atomic<clio::run::u64> volume_refusals_{0};   ///< operations refused

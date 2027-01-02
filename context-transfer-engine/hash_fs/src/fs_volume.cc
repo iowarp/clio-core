@@ -379,7 +379,18 @@ clio::run::TaskResume Runtime::FinishStart(bool &ok) {
   // On a restart, name every link this container homes in the CTE again:
   // idempotent, and it names the files of a volume written before links
   // had flat CTE tag names (the core drops those old names itself).
-  if (ok && is_restart_) CLIO_CO_AWAIT(RepublishHomeNames());
+  if (ok && is_restart_) {
+    if (NumContainers() > 1) {
+      // Once the pool is open (StepVolume). This loads every block homed here,
+      // and after a restart a loaded block is pushed to all containers, which
+      // may have cached it. When all nodes restart at once each waited here
+      // for the others, and none could answer before its own Create was done:
+      // only the end of the leases, 12 s later, let them go on.
+      names_owed_ = true;
+    } else {
+      CLIO_CO_AWAIT(RepublishHomeNames());
+    }
+  }
   start_finished_ = true;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -408,6 +419,11 @@ clio::run::TaskResume Runtime::StepVolume() {
     }
     if (volume_ok_.load()) CLIO_CO_AWAIT(ComparePeerVersions());
     if (volume_ok_.load() && !root_table_made_) CLIO_CO_AWAIT(MakeRootTable());
+    if (volume_ok_.load() && names_owed_) {
+      names_owed_ = false;
+      // A name that was changed meanwhile keeps its newer state.
+      CLIO_CO_AWAIT(RepublishHomeNames());
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
