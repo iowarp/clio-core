@@ -48,6 +48,7 @@
 #include <clio_cte/replication/replication_runtime.h>
 #include <clio_cte/replication/store_ids.h>
 
+#include <algorithm>
 #include <sstream>
 
 namespace clio::cte::replication {
@@ -60,6 +61,9 @@ constexpr const char *kAcceptedKey = "~accepted"; ///< containers given up
 /** How long operations wait for the answers before they are refused. Longer
  *  than a peer takes to be seen alive again (its next liveness probe). */
 constexpr std::chrono::seconds kKnownWait{15};
+/** The same while every container that has not answered counts as down. After a
+ *  healed partition those are up, and only the next probe shows it. */
+constexpr std::chrono::seconds kPeerBackWait{10};
 /** Between two log lines about what a refusing owner waits for. */
 constexpr std::chrono::seconds kRefuseLogEvery{60};
 constexpr double kMarkPollUs = 1000.0;
@@ -546,10 +550,14 @@ void Runtime::StepRefuseLocked(OwedBlobs::Clock::time_point now) {
   const OwedBlobs::Lists lists =
       owed_->blobs_.Known(alive, MarksNeeded(), accepted_, &missing_);
   owed_lists_in_ = lists == OwedBlobs::Lists::kIn;
+  const bool down = std::any_of(
+      missing_.begin(), missing_.end(),
+      [&alive](clio::run::u32 c) { return !alive(c); });
+  const auto waited = now - owed_->blobs_.Started();
   const bool refuse =
-      lists == OwedBlobs::Lists::kRefuse ||
-      (lists == OwedBlobs::Lists::kWait &&
-       now - owed_->blobs_.Started() >= kKnownWait);
+      (lists == OwedBlobs::Lists::kRefuse &&
+       (!down || waited >= kPeerBackWait)) ||
+      (lists == OwedBlobs::Lists::kWait && waited >= kKnownWait);
   if (refuse && !refusing_.exchange(true)) {
     // Caches above may hold copies from before the absence.
     CLIO_IPC->NoteHandbackLanded();
