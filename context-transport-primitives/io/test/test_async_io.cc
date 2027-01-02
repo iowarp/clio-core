@@ -41,6 +41,7 @@
 #else
 #include <unistd.h>
 #endif
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -282,6 +283,47 @@ static bool RunPosixAioLimitTest() {
 }
 #endif
 
+#if CTP_ENABLE_LIBAIO
+/**
+ * Keep a backend's queue full for many rounds and get every completion, once:
+ * its completion ring wraps around several times.
+ * @param backend the backend
+ * @return whether all completed with the right size
+ */
+static bool RunFullQueueTest(ctp::AsyncIoBackend backend) {
+  constexpr int kRounds = 100;
+  const std::string path = CreateTempFile("full_queue");
+  auto io = ctp::AsyncIoFactory::Get(kIoDepth, backend);
+  if (!io || !io->Open(path, O_RDWR, 0644)) return false;
+  void *buf = AlignedMalloc(kBlockSize, kBlockSize);
+  memset(buf, 7, kBlockSize);
+  bool ok = true;
+  for (int round = 0; ok && round < kRounds; ++round) {
+    std::vector<ctp::IoToken> waiting;
+    for (size_t i = 0; i < kIoDepth; ++i) {
+      waiting.push_back(io->Write(buf, kBlockSize,
+                                  static_cast<int64_t>(i * kBlockSize)));
+      ok = ok && waiting.back() != ctp::kInvalidIoToken;
+    }
+    const auto end = std::chrono::steady_clock::now() +
+                     std::chrono::seconds(30);
+    while (ok && !waiting.empty()) {
+      ctp::IoResult result;
+      if (io->IsComplete(waiting.back(), result)) {
+        ok = result.bytes_transferred == static_cast<ssize_t>(kBlockSize);
+        waiting.pop_back();
+      } else {
+        ok = std::chrono::steady_clock::now() < end;
+      }
+    }
+  }
+  io->Close();
+  AlignedFree(buf);
+  remove(path.c_str());
+  return ok;
+}
+#endif
+
 TEST_CASE("TestAsyncIO") {
   PAGE_DIVIDE("Default") {
     bool ok = RunAlignedWriteReadTest(ctp::AsyncIoBackend::kDefault);
@@ -302,6 +344,10 @@ TEST_CASE("TestAsyncIO") {
   PAGE_DIVIDE("LinuxAioUnaligned") {
     bool ok = RunUnalignedWriteReadTest(ctp::AsyncIoBackend::kLinuxAio);
     REQUIRE(ok);
+  }
+
+  PAGE_DIVIDE("LinuxAioFullQueue") {
+    REQUIRE(RunFullQueueTest(ctp::AsyncIoBackend::kLinuxAio));
   }
 #endif
 
